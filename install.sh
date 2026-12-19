@@ -1,8 +1,8 @@
 #!/bin/bash
-# V2bX 后端管理脚本（Wei 定制版 v0.2.12-wei）
+# V2bX 后端管理脚本（Wei 定制版 v0.2.12.1-wei）
 # https://github.com/emperorkingdom/hello-world
 
-DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.12-wei/V2bX-wei-linux-amd64.tar.gz"
+DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.12.1-wei/V2bX-wei-linux-amd64.tar.gz"
 SCRIPT_URL="https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh"
 INSTALL_DIR="/usr/local/V2bX"
 CONFIG_DIR="/etc/V2bX"
@@ -98,6 +98,61 @@ fetch_and_extract() {
     rm -rf "$tmpdir"
 }
 
+
+# 内嵌示例配置：包内 config.json 缺失时也能生成（与 example/config.json 一致）
+write_example_config() { # write_example_config <目标路径>
+    cat > "$1" <<'V2BX_EXAMPLE_EOF'
+{
+  "Log": {
+    "Level": "info",
+    "Output": ""
+  },
+  "Cores": [
+    {
+      "Type": "sing",
+      "Log": {
+        "Level": "info",
+        "Timestamp": true
+      },
+      "NTP": {
+        "Enable": false,
+        "Server": "time.apple.com",
+        "ServerPort": 0
+      },
+      "OriginalPath": "/etc/V2bX/sing_origin.json"
+    }
+  ],
+  "Nodes": [
+    {
+      "Core": "sing",
+      "ApiHost": "http://127.0.0.1",
+      "ApiKey": "test",
+      "NodeID": 33,
+      "NodeType": "shadowsocks",
+      "Timeout": 30,
+      "ListenIP": "0.0.0.0",
+      "SendIP": "0.0.0.0",
+      "DeviceOnlineMinTraffic": 200,
+      "MinReportTraffic": 0,
+      "TCPFastOpen": false,
+      "SniffEnabled": true,
+      "CertConfig": {
+        "CertMode": "self",
+        "RejectUnknownSni": false,
+        "CertDomain": "example.com",
+        "CertFile": "/etc/V2bX/fullchain.cer",
+        "KeyFile": "/etc/V2bX/cert.key",
+        "Provider": "cloudflare",
+        "DNSEnv": {
+          "EnvName": "env1"
+        }
+      }
+    }
+  ]
+}
+V2BX_EXAMPLE_EOF
+}
+
 ensure_config() { # 配置不存在才放示例
     mkdir -p "$CONFIG_DIR"
     if [ ! -f "$CONFIG_DIR/config.json" ]; then
@@ -105,7 +160,8 @@ ensure_config() { # 配置不存在才放示例
             cp "$INSTALL_DIR/config.json" "$CONFIG_DIR/config.json"
             echo "已放入示例配置 $CONFIG_DIR/config.json，请修改后再启动"
         else
-            echo "警告：未找到示例配置，请手动创建 $CONFIG_DIR/config.json"
+            write_example_config "$CONFIG_DIR/config.json"
+            echo "已放入示例配置 $CONFIG_DIR/config.json，请修改后再启动"
         fi
     else
         echo "已有配置 $CONFIG_DIR/config.json，不覆盖"
@@ -193,7 +249,8 @@ do_gen_config() {
         cp "$INSTALL_DIR/config.json" "$CONFIG_DIR/config.json"
         echo "已生成示例配置 $CONFIG_DIR/config.json，选 0 修改 ApiHost / ApiKey / NodeID"
     else
-        echo "未找到示例配置（$INSTALL_DIR/config.json），请先选 1 安装 V2bX"
+        write_example_config "$CONFIG_DIR/config.json"
+        echo "已生成示例配置 $CONFIG_DIR/config.json，选 0 修改 ApiHost / ApiKey / NodeID"
     fi
 }
 
