@@ -1,8 +1,8 @@
 #!/bin/bash
-# V2bX 修复更新版一键安装脚本（Wei 定制版 v0.1.0-wei）
+# V2bX 修复更新版一键安装脚本（Wei 定制版 v0.1.1-wei）
 set -e
 
-DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.1.0-wei/V2bX-wei-linux-amd64.tar.gz"
+DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.1.1-wei/V2bX-wei-linux-amd64.tar.gz"
 INSTALL_DIR="/usr/local/V2bX"
 CONFIG_DIR="/etc/V2bX"
 

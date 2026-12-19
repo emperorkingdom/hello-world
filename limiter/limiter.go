@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/common/format"
-	"github.com/InazumaV/V2bX/conf"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/common/format"
+	"github.com/emperorkingdom/hello-world/conf"
 	"github.com/juju/ratelimit"
 )
 

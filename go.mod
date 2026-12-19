@@ -1,4 +1,4 @@
-module github.com/InazumaV/V2bX
+module github.com/emperorkingdom/hello-world
 
 go 1.27
 

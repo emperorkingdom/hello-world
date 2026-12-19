@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/common/task"
-	"github.com/InazumaV/V2bX/conf"
-	vCore "github.com/InazumaV/V2bX/core"
-	"github.com/InazumaV/V2bX/limiter"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/common/task"
+	"github.com/emperorkingdom/hello-world/conf"
+	vCore "github.com/emperorkingdom/hello-world/core"
+	"github.com/emperorkingdom/hello-world/limiter"
 	log "github.com/sirupsen/logrus"
 )
 

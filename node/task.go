@@ -3,10 +3,10 @@ package node
 import (
 	"time"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/common/task"
-	vCore "github.com/InazumaV/V2bX/core"
-	"github.com/InazumaV/V2bX/limiter"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/common/task"
+	vCore "github.com/emperorkingdom/hello-world/core"
+	"github.com/emperorkingdom/hello-world/limiter"
 	log "github.com/sirupsen/logrus"
 )
 

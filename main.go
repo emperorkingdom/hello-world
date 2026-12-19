@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/InazumaV/V2bX/cmd"
+	"github.com/emperorkingdom/hello-world/cmd"
 )
 
 func main() {
