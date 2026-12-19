@@ -6,8 +6,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/conf"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/conf"
 )
 
 type Selector struct {

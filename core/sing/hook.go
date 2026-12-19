@@ -6,12 +6,12 @@ import (
 	"net"
 	"sync"
 
-	"github.com/InazumaV/V2bX/common/format"
-	"github.com/InazumaV/V2bX/common/rate"
+	"github.com/emperorkingdom/hello-world/common/format"
+	"github.com/emperorkingdom/hello-world/common/rate"
 
-	"github.com/InazumaV/V2bX/limiter"
+	"github.com/emperorkingdom/hello-world/limiter"
 
-	"github.com/InazumaV/V2bX/common/counter"
+	"github.com/emperorkingdom/hello-world/common/counter"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	N "github.com/sagernet/sing/common/network"
