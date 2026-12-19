@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing-tun"
 )
 
 var _ adapter.ConnectionTracker = (*HookServer)(nil)
@@ -111,4 +112,8 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 	t := actual.(*counter.TrafficCounter)
 	conn = counter.NewPacketConnCounter(conn, t.GetCounter(m.User))
 	return conn
+}
+
+func (h *HookServer) RoutedFlow(_ context.Context, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
+	return nil
 }

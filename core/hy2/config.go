@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"net/url"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/masq"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
+	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
 	"github.com/apernet/hysteria/extras/v2/sniff"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 	"github.com/emperorkingdom/hello-world/api/panel"
@@ -141,11 +143,7 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 	case "", "plain":
 		return conn, nil
 	case "salamander":
-		ob, err := obfs.NewSalamanderObfuscator([]byte(info.Hysteria2.ObfsPassword))
-		if err != nil {
-			return nil, err
-		}
-		return obfs.WrapPacketConn(conn, ob), nil
+		return obfs.WrapPacketConnSalamander(conn, []byte(info.Hysteria2.ObfsPassword))
 	default:
 		return nil, fmt.Errorf("unsupported obfuscation type")
 	}
@@ -239,7 +237,15 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 
 	if c.ACL.File != "" {
 		hasACL = true
-		acl, err := outbounds.NewACLEngineFromFile(c.ACL.File, obs, gLoader)
+		data, err := os.ReadFile(c.ACL.File)
+		if err != nil {
+			return nil, err
+		}
+		rules, err := acl.TranslateText(string(data), c.ACL.File)
+		if err != nil {
+			return nil, err
+		}
+		acl, err := outbounds.NewACLEngine(rules, obs, gLoader)
 		if err != nil {
 			return nil, err
 		}
@@ -247,7 +253,11 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	} else if len(c.ACL.Inline) > 0 {
 		n.Logger.Debug("found ACL Inline:", zap.Strings("Inline", c.ACL.Inline))
 		hasACL = true
-		acl, err := outbounds.NewACLEngineFromString(strings.Join(c.ACL.Inline, "\n"), obs, gLoader)
+		rules, err := acl.TranslateText(strings.Join(c.ACL.Inline, "\n"), "inline")
+		if err != nil {
+			return nil, err
+		}
+		acl, err := outbounds.NewACLEngine(rules, obs, gLoader)
 		if err != nil {
 			return nil, err
 		}

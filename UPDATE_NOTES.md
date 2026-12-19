@@ -121,3 +121,23 @@ GOEXPERIMENT=jsonv2 go build -tags "sing xray hysteria2 with_quic with_grpc with
   启用需要真实面板联调验证，本次只加 nil 配置防护，不启用。
 - dispatcher 对非法 destination 的 panic 为上游 xray 风格，未改。
 - 真实面板对接、真实流量仍需实机测试（143 测试机）。
+
+## v0.2.0-wei（2026-12-19）：三大内核彻底更新
+
+Wei 同意后完成此前记录的「大工程」：把 fork 动态用户 API 移植到新版 sing-box。
+
+| 内核 | 旧 | 新 |
+|---|---|---|
+| sing-box | wyx2685 fork v1.13.0-alpha.5 基底 | 上游 v1.14.10 + 移植 AddUsers/DelUsers（8 协议）、xtls/reality 替换、InboundManager.Remove、动态 inbound 启动适配；源码随仓库放在 `sing-box/` 子目录（go.mod replace ./sing-box） |
+| xray-core | wyx2685 fork 20251202（v1.251202.0） | wyx2685 fork 20261210（8b958a12，含上游 v26.11.9） |
+| hysteria2 | v2.6.4 | v2.14.1（修复旧版已披露漏洞） |
+
+适配改动：hy2 salamander/ACL 新 API；xray dispatcher ExcludeForDomain/ExcludeForIP、删已移除包
+（reverse/blackhole/headers）、SS IVCheck/CipherType_NONE；V2bX sing hook RoutedFlow、
+box.Context 证书注册表参数；sing SS MultiInbound users 字段、reality PrivateKey ecdh 类型。
+
+验证：全内核 tags 构建通过、go vet 干净、common/limiter/cmd 测试+race 通过。
+143 独立测试实例（节点 91-95，xray VLESS Reality / hy2 核心 / sing VMess+Trojan+SS）
+五协议实连出口正确、流量上报、用户增删同步（约 60 秒周期）均通过；测完已清理实例，
+生产香港.3 与 V2bX-test 全程未动。注意：xray 新版 Reality 需较新客户端，
+旧 sing-box 客户端握手失败，新版客户端正常。
