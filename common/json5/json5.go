@@ -2,8 +2,16 @@ package json5
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 )
+
+// MaxInputBytes caps how much prep buffers. Callers wrap the reader
+// in io.LimitReader(10MB), but that only limits what they read back
+// out: prep itself consumed the underlying reader unbounded, so a
+// huge local config or a remote Include URL streaming endless data
+// would OOM/hang despite the apparent limit.
+const MaxInputBytes = 10 << 20
 
 type TrimNodeReader struct {
 	r  io.Reader
@@ -48,11 +56,14 @@ func consumeComment(s []byte, i int) int {
 
 func prep(r io.Reader) (s []byte, err error) {
 	buf := &bytes.Buffer{}
-	_, err = io.Copy(buf, r)
-	s = buf.Bytes()
+	_, err = io.Copy(buf, io.LimitReader(r, MaxInputBytes+1))
 	if err != nil {
-		return
+		return nil, err
 	}
+	if buf.Len() > MaxInputBytes {
+		return nil, fmt.Errorf("config input exceeds %d bytes", MaxInputBytes)
+	}
+	s = buf.Bytes()
 
 	i := 0
 	for i < len(s) {

@@ -107,6 +107,19 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// clampTrafficThreshold bounds a KB traffic threshold so the byte
+// conversions downstream (x1024 / x1000) cannot overflow int64.
+func clampTrafficThreshold(v int64) int64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > 1<<40:
+		return 1 << 40
+	default:
+		return v
+	}
+}
+
 type Options struct {
 	Name                   string          `json:"Name"`
 	Core                   string          `json:"Core"`
@@ -132,6 +145,12 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	if o.CertConfig != nil {
 		o.CertConfig.CertMode = strings.ToLower(strings.TrimSpace(o.CertConfig.CertMode))
 	}
+	// Clamp traffic thresholds: negative values made every user
+	// (even zero-traffic) report every cycle, and huge values
+	// overflowed the *1024 / *1000 byte conversions downstream
+	// into negative thresholds with the same effect.
+	o.ReportMinTraffic = clampTrafficThreshold(o.ReportMinTraffic)
+	o.DeviceOnlineMinTraffic = clampTrafficThreshold(o.DeviceOnlineMinTraffic)
 	o.Core = strings.ToLower(strings.TrimSpace(o.Core))
 	switch o.Core {
 	case "xray":

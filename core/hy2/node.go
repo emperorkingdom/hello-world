@@ -38,9 +38,9 @@ func (n *Hysteria2node) close() error {
 }
 
 func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	if len(info.RawDNS.DNSJson) != 0 || len(info.RawDNS.DNSMap) != 0 {
-		h.Logger.Warn("panel DNS routes ignored on hysteria2 core", zap.String("tag", tag))
-	}
+	// Panel DNS routes are applied in getOutboundConfig (dns.go);
+	// unusable entries degrade to the default resolver with warnings
+	// there, never failing the node.
 	var c serverConfig
 	v := viper.New()
 	if len(config.Hysteria2ConfigPath) != 0 {

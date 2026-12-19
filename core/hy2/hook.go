@@ -2,6 +2,7 @@ package hy2
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/emperorkingdom/hello-world/common/counter"
@@ -28,6 +29,14 @@ type HookServer struct {
 	// closest equivalent.
 	streamsMu sync.Mutex
 	streams   map[string]map[server.HyStream]struct{}
+	// streamOwner is the reverse index of streams: UntraceStream
+	// used to scan every user's set under streamsMu (42us at 1000
+	// users online, blocking all Trace/Untrace calls).
+	streamOwner map[server.HyStream]string
+	// trafficCounter caches Counter[h.Tag] so LogTraffic does not
+	// allocate a throwaway TrafficCounter for LoadOrStore on every
+	// chunk. The sync.Map stays for GetUserTrafficSlice/DelUsers.
+	trafficCounter atomic.Pointer[counter.TrafficCounter]
 }
 
 func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamStats) {
@@ -37,6 +46,7 @@ func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamSta
 	h.streamsMu.Lock()
 	if h.streams == nil {
 		h.streams = make(map[string]map[server.HyStream]struct{})
+		h.streamOwner = make(map[server.HyStream]string)
 	}
 	set := h.streams[stats.AuthID]
 	if set == nil {
@@ -44,18 +54,19 @@ func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamSta
 		h.streams[stats.AuthID] = set
 	}
 	set[stream] = struct{}{}
+	h.streamOwner[stream] = stats.AuthID
 	h.streamsMu.Unlock()
 }
 
 func (h *HookServer) UntraceStream(stream server.HyStream) {
 	h.streamsMu.Lock()
-	for id, set := range h.streams {
-		if _, ok := set[stream]; ok {
+	if id, ok := h.streamOwner[stream]; ok {
+		delete(h.streamOwner, stream)
+		if set := h.streams[id]; set != nil {
 			delete(set, stream)
 			if len(set) == 0 {
 				delete(h.streams, id)
 			}
-			break
 		}
 	}
 	h.streamsMu.Unlock()
@@ -71,6 +82,7 @@ func (h *HookServer) closeUserStreams(uuids []string) {
 	for _, uuid := range uuids {
 		for stream := range h.streams[uuid] {
 			toClose = append(toClose, stream)
+			delete(h.streamOwner, stream)
 		}
 		delete(h.streams, uuid)
 	}
@@ -138,14 +150,18 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		}
 	}
 
-	c, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
-	if tc, ok := c.(*counter.TrafficCounter); ok {
-		tc.Rx(id, int(rx))
-		tc.Tx(id, int(tx))
-		return true
+	tc := h.trafficCounter.Load()
+	if tc == nil {
+		c, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
+		var ok bool
+		tc, ok = c.(*counter.TrafficCounter)
+		if !ok || tc == nil {
+			return false
+		}
+		h.trafficCounter.Store(tc)
 	}
-
-	return false
+	tc.AddUpDown(id, int64(tx), int64(rx))
+	return true
 }
 
 func (s *HookServer) LogOnlineState(id string, online bool) {

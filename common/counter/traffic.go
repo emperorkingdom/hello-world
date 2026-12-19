@@ -96,3 +96,15 @@ func (c *TrafficCounter) Tx(uuid string, n int) {
 	cts := c.GetCounter(uuid)
 	cts.UpCounter.Add(int64(n))
 }
+
+// AddUpDown adds both directions with a single counter lookup
+// (hy2 LogTraffic calls this per chunk).
+func (c *TrafficCounter) AddUpDown(uuid string, up, down int64) {
+	cts := c.GetCounter(uuid)
+	if up != 0 {
+		cts.UpCounter.Add(up)
+	}
+	if down != 0 {
+		cts.DownCounter.Add(down)
+	}
+}

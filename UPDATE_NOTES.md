@@ -348,3 +348,79 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   GitHub 推送审批再次超时（v0.2.4+v0.2.5 代码均未推），Release 待建，
   一键链接暂 404。包 SHA256
   724c8ce3e47406df37bcc546c4478adf00c13ec4afc01fc86a73e3602a706127。
+
+### 未发布（hy2 面板 DNS 真支持，2026-12-19 晚）
+
+- **hy2 面板 DNS 路由已实现**（此前 Warn 丢弃）：面板当前实际下发为空
+  （v2_server_route 0 行），无 DNS 时链路与旧版逐字节一致、零行为变化。
+  实现走 hysteria extras 的 PluggableOutbound 管线（core/hy2/dns.go）：
+  命中域名 → 面板指定 resolver（UDP/TCP/DoT/DoH/localhost 均可）→
+  ACL/direct；未命中 → 原链路（本地 resolver 配置/系统 DNS）不变。
+  DNSMap 按路由顺序首命中；DNSJson（xray 格式）优先于 DNSMap，
+  servers[].domains 分流、无 domains 的首个 server 作默认（其余忽略
+  并 Warn）、hosts IP 钉死支持。域名规则支持 domain:/full:/keyword:/
+  regexp:/裸词（xray 裸词=子串语义）；geosite:/ext:/fakedns/quic/h2c/
+  expectedIPs 不支持，逐条 Warn 跳过，坏条目永不拖死节点。
+- **失败回退（稳字当头）**：面板 resolver 无结果（超时/NXDOMAIN/坏
+  服务器）时请求自动回退原链路解析，只多约 2-4 秒延迟，不会因面板
+  DNS 写错把域名打死（对齐 xray 试下一个 server 的语义）。
+- **sing 评估（本轮不做）**：sing DNS 固化于 box 创建、无 per-node
+  运行时换规则 API，真支持需 fork 热替换或全量 reload（断连风险），
+  维持 Warn 丢弃 + OriginalPath 静态配置。
+- 验证：core/hy2 单测新增 6 个（匹配语义/DNSMap 分流/失败回退/
+  DNSJson 默认+hosts/无 DNS 零改动/地址形式）+ race 过，vet 干净；
+  143 独立实例全栈实测（假面板下发 dns 路由 + UDP 假 DNS 记录查询 +
+  sing-box hy2 客户端）：命中域名仅经面板 DNS 解析成功、未命中走
+  默认且假 DNS 未收到查询，测完清理，生产与 V2bX-test 未动。
+  未推 GitHub、未换生产。
+
+### v0.2.6-wei 候选（2026-12-19 晚，异常数据 fuzz + 泄漏长跑 + 性能剖析，未发布未上生产）
+
+- **P0：面板返回 `{"data":null}` 崩进程**（api/panel/user.go）：
+  jsontext 的 key token 被 PeekKind 作废后又被读取，panic。
+  FuzzDecodeUsersJSON 首轮即命中（语料已入库 testdata）。先取
+  key 字符串再 Peek。
+- **P0：13 字节 msgpack 用户列表 OOM 崩进程**：vmihailenco/msgpack
+  slice 解码按声称长度预分配且其 alloc-limit 守卫上游写错
+  （`flags&8 != 1` 恒真），声称 40 亿用户 → 试图分配 160GB
+  fatal。改手动解码：响应体上限 32MB、迭代式嵌套深度预检
+  （≤128，防 Skip 递归爆栈）、用户数上限 100 万校验后才分配；
+  msgpack 缺 "users" 字段改报错（此前解成空列表删光所有用户，
+  与 JSON 路径对齐）。JSON 路径加 32MB 流式上限+用户数上限。
+- **面板响应体上限**（api/panel/panel.go）：resty
+  SetResponseBodyLimit 32MB（此前 60MB 节点配置建 126 万条审计
+  规则、堆 +420MB）；body-too-large 不重试；NodeID≤0 启动报错。
+- **审计规则上限**（limiter/rule.go）：域名/协议规则各 ≤10000、
+  单模式 ≤4096 字节，超限保留旧规则报错。
+- **用户行清洗**：空/超长（>1024）/重复 UUID 行丢弃并记日志，
+  其余正常同步；alive 负数钳 0（此前可绕跨节点设备限制）；
+  ReportUserTraffic 重复 UID 累加而非覆盖。
+- **conf/json5**：json5 prep 此前无界读入（调用方 10MB
+  LimitReader 只限读出不限读入），远程 Include 可 OOM；现
+  10MB 上限报错。ReportMinTraffic/DeviceOnlineMinTraffic 钳
+  [0, 2^40]（负数/溢出曾使零流量用户每周期上报）。
+- **性能**：hy2 UntraceStream O(在线用户数) 持锁扫描 →
+  反向映射（1000 用户 42.6µs→0.53µs）；hy2 LogTraffic 缓存
+  counter + 单次查表（1.84µs→0.11µs，5→1 allocs）；limiter
+  CheckLimit 同 IP 快路径（352→174ns，6→1 allocs）；
+  format.UserTag 去 Sprintf；sing hook / xray dispatcher
+  LoadOrStore 改 Load 先行免抛弃分配。CheckDomainRule 实测
+  100 条规则 0.3µs，未做合并正则（收益小风险大）。
+- **泄漏长跑**：进程内 churn 单测（limiter 重建/用户增删/
+  在线排空/counter/task 启停/hy2 流追踪）goroutine 与堆无增长；
+  本地假面板 e2e：sing vmess + xray vless + hy2 三节点每 5 秒
+  改端口重载+用户集轮换+垃圾连接循环 160 秒（约 95 次重载），
+  RSS 75.6→79MB 后平台（后 100 秒 78.4-79.4MB），线程 9、fd 10
+  恒定，0 panic。
+- 新增 fuzz：FuzzDecodeUsersJSON / FuzzDecodeUsersMsgpack /
+  FuzzPanelResponses / FuzzConfUnmarshal / FuzzTrimNodeReader
+  （本轮各跑 30-50 秒，合计约 200 万次执行，除上述 P0 外无
+  新崩溃）+ 异常回归测试与 benchmark。构建+vet 干净，全包
+  测试过（conf TestConf_Watch 原项目死等除外），定向 race 过。
+  未推 GitHub、未换生产、未动 V2bX-test。
+
+### v0.2.6-wei 发布（2026-12-19 晚）
+- 含上两段全部内容：hy2 面板 DNS 真支持 + fuzz 双 P0 修复 +
+  响应上限/规则上限/用户清洗 + 性能优化。面板当前无 DNS 路由
+  下发，hy2 DNS 为零改动路径；将来下发即自动生效，失败回退
+  默认解析。生产换版与验证见本轮报告。

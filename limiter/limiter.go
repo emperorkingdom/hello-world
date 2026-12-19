@@ -184,41 +184,58 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 		return nil, true
 	}
 	if countOnline && ip != "" {
-		// Store online user for device limit
-		newipMap := new(sync.Map)
-		newipMap.Store(ip, uid)
 		aliveIp := l.aliveCount(uid)
-		// If any device is online
-		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
-			oldipMap := v.(*sync.Map)
-			// If this is a new ip
-			if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
-				if v, loaded := l.OldUserOnline.Load(ip); loaded {
-					if v.(int) == uid {
-						l.OldUserOnline.Delete(ip)
-					}
-				} else if deviceLimit > 0 {
-					// Count this node's current IPs too: the panel
-					// alive count lags, so concurrent new IPs would
-					// otherwise all pass the device limit.
-					local := 0
-					oldipMap.Range(func(_, _ interface{}) bool { local++; return true })
-					if deviceLimit <= aliveIp || local > deviceLimit {
-						oldipMap.Delete(ip)
+		// checkNewIP applies the device limit for an IP that was
+		// just added to ipMap; on reject it removes the IP again.
+		checkNewIP := func(ipMap *sync.Map) (reject bool) {
+			if v, loaded := l.OldUserOnline.Load(ip); loaded {
+				if v.(int) == uid {
+					l.OldUserOnline.Delete(ip)
+				}
+				return false
+			}
+			if deviceLimit > 0 {
+				// Count this node's current IPs too: the panel
+				// alive count lags, so concurrent new IPs would
+				// otherwise all pass the device limit.
+				local := 0
+				ipMap.Range(func(_, _ interface{}) bool { local++; return true })
+				if deviceLimit <= aliveIp || local > deviceLimit {
+					ipMap.Delete(ip)
+					return true
+				}
+			}
+			return false
+		}
+		if v, ok := l.UserOnlineIP.Load(taguuid); ok {
+			// User already online on this node. The common case
+			// (same IP reconnecting) is one LoadOrStore hit with
+			// no allocation; previously a throwaway sync.Map was
+			// built for LoadOrStore on every connection.
+			ipMap := v.(*sync.Map)
+			if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
+				if checkNewIP(ipMap) {
+					return nil, true
+				}
+			}
+		} else {
+			newipMap := new(sync.Map)
+			newipMap.Store(ip, uid)
+			if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
+				// Raced with another first connection.
+				ipMap := v.(*sync.Map)
+				if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
+					if checkNewIP(ipMap) {
 						return nil, true
 					}
 				}
-			}
-		} else if v, ok := l.OldUserOnline.Load(ip); ok {
-			if v.(int) == uid {
-				l.OldUserOnline.Delete(ip)
-			}
-		} else {
-			if deviceLimit > 0 {
-				if deviceLimit <= aliveIp {
-					l.UserOnlineIP.CompareAndDelete(taguuid, newipMap)
-					return nil, true
+			} else if v, ok := l.OldUserOnline.Load(ip); ok {
+				if v.(int) == uid {
+					l.OldUserOnline.Delete(ip)
 				}
+			} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+				l.UserOnlineIP.CompareAndDelete(taguuid, newipMap)
+				return nil, true
 			}
 		}
 	}

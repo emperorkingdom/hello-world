@@ -69,8 +69,7 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 			}
 		}
 	}
-	actual, _ := h.counter.LoadOrStore(m.Inbound, counter.NewTrafficCounter())
-	t := actual.(*counter.TrafficCounter)
+	t := h.trafficCounterFor(m.Inbound)
 	conn = counter.NewConnCounter(conn, t.GetCounter(m.User))
 	return conn
 }
@@ -115,8 +114,7 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 			}
 		}
 	}
-	actual, _ := h.counter.LoadOrStore(m.Inbound, counter.NewTrafficCounter())
-	t := actual.(*counter.TrafficCounter)
+	t := h.trafficCounterFor(m.Inbound)
 	conn = counter.NewPacketConnCounter(conn, t.GetCounter(m.User))
 	return conn
 }
@@ -134,4 +132,15 @@ func destinationString(d M.Socksaddr) string {
 		return d.Fqdn
 	}
 	return d.Addr.String()
+}
+
+// trafficCounterFor returns the per-inbound counter, creating it on
+// first use. Load first so the common path does not allocate a
+// throwaway TrafficCounter for LoadOrStore per connection.
+func (h *HookServer) trafficCounterFor(inbound string) *counter.TrafficCounter {
+	if v, ok := h.counter.Load(inbound); ok {
+		return v.(*counter.TrafficCounter)
+	}
+	actual, _ := h.counter.LoadOrStore(inbound, counter.NewTrafficCounter())
+	return actual.(*counter.TrafficCounter)
 }

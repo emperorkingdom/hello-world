@@ -193,7 +193,7 @@ func (n *Hysteria2node) getRequestHook(c *serverConfig) (server.RequestHook, err
 	return nil, nil
 }
 
-func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, error) {
+func (n *Hysteria2node) getOutboundConfig(c *serverConfig, rawDNS panel.RawDNS) (server.Outbound, error) {
 	// Resolver, ACL, actual outbound are all implemented through the Outbound interface.
 	// Depending on the config, we build a chain like this:
 	// Resolver(ACL(Outbounds...))
@@ -276,6 +276,9 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 		uOb = obs[0].Outbound
 	}
 
+	// base is the ACL-or-direct stage before the config resolver;
+	// panel DNS feeds into it directly (see dns.go).
+	base := uOb
 	switch strings.ToLower(c.Resolver.Type) {
 	case "", "system":
 		if hasACL {
@@ -307,6 +310,9 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	default:
 		return nil, fmt.Errorf("unsupported resolver type")
 	}
+	// Panel DNS dispatch in front of the whole chain; a no-op
+	// returning uOb unchanged when the panel sent no DNS routes.
+	uOb = wrapPanelDNS(rawDNS, base, uOb, n.Logger)
 	Outbound := &outbounds.PluggableOutboundAdapter{PluggableOutbound: uOb}
 
 	return Outbound, nil
@@ -527,7 +533,7 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		_ = conn.Close()
 		return nil, err
 	}
-	Outbound, err := n.getOutboundConfig(c)
+	Outbound, err := n.getOutboundConfig(c, info.RawDNS)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

@@ -147,6 +147,26 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
+// trafficCounterFor / linkManagerFor load-or-create without
+// allocating a throwaway value for LoadOrStore on every connection.
+func (d *DefaultDispatcher) trafficCounterFor(tag string) *counter.TrafficCounter {
+	if v, ok := d.Counter.Load(tag); ok {
+		return v.(*counter.TrafficCounter)
+	}
+	actual, _ := d.Counter.LoadOrStore(tag, counter.NewTrafficCounter())
+	return actual.(*counter.TrafficCounter)
+}
+
+func (d *DefaultDispatcher) linkManagerFor(email string) *LinkManager {
+	if v, ok := d.LinkManagers.Load(email); ok {
+		return v.(*LinkManager)
+	}
+	actual, _ := d.LinkManagers.LoadOrStore(email, &LinkManager{
+		links: make(map[*ManagedWriter]buf.Reader),
+	})
+	return actual.(*LinkManager)
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -193,10 +213,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lmActual, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{
-			links: make(map[*ManagedWriter]buf.Reader),
-		})
-		lm := lmActual.(*LinkManager)
+		lm := d.linkManagerFor(user.Email)
 		managedWriter := &ManagedWriter{
 			writer:  uplinkWriter,
 			manager: lm,
@@ -208,8 +225,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
 			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
 		}
-		tActual, _ := d.Counter.LoadOrStore(sessionInbound.Tag, counter.NewTrafficCounter())
-		t := tActual.(*counter.TrafficCounter)
+		t := d.trafficCounterFor(sessionInbound.Tag)
 
 		ts := t.GetCounter(user.Email)
 		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
@@ -368,10 +384,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lmActual, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{
-			links: make(map[*ManagedWriter]buf.Reader),
-		})
-		lm := lmActual.(*LinkManager)
+		lm := d.linkManagerFor(user.Email)
 		managedWriter := &ManagedWriter{
 			writer:  outbound.Writer,
 			manager: lm,
@@ -388,8 +401,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				outbound.Reader = rate.NewRateLimitTimeoutReader(&buf.TimeoutWrapperReader{Reader: outbound.Reader}, w)
 			}
 		}
-		tActual, _ := d.Counter.LoadOrStore(sessionInbound.Tag, counter.NewTrafficCounter())
-		t := tActual.(*counter.TrafficCounter)
+		t := d.trafficCounterFor(sessionInbound.Tag)
 
 		ts := t.GetCounter(user.Email)
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}

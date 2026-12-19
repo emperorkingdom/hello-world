@@ -46,6 +46,12 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid ApiHost %q: must be http(s)://host", c.APIHost)
 	}
+	if c.NodeID <= 0 {
+		// A missing/typo'd NodeID otherwise polls the panel forever
+		// with node_id=0/-1 and the node never comes up, with only
+		// panel-side errors in the log.
+		return nil, fmt.Errorf("invalid NodeID %d: must be positive", c.NodeID)
+	}
 	var client *resty.Client
 	if c.APISendIP != "" {
 		ip := net.ParseIP(c.APISendIP)
@@ -68,6 +74,13 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		timeout = 10
 	}
 	client.SetTimeout(time.Duration(timeout) * time.Second)
+	// Cap buffered response bodies (node config, alive list, push
+	// acks): without this a broken/hostile panel could stream an
+	// unbounded body into memory (a 60MB node config built 1.26M
+	// audit rules / +420MB heap). 32MB is far above any legitimate
+	// node config. GetUserList sets DoNotParseResponse, which
+	// bypasses this limit, and enforces its own cap instead.
+	client.SetResponseBodyLimit(32 << 20)
 	client.SetRetryCount(1)
 	client.AddRetryCondition(func(resp *resty.Response, err error) bool {
 		if err == nil || resp == nil || resp.Request == nil || resp.Request.Method != "GET" {
@@ -76,6 +89,9 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			return false // timeout: wait for next cycle
+		}
+		if errors.Is(err, resty.ErrResponseBodyTooLarge) {
+			return false // retrying just downloads the huge body again
 		}
 		return true
 	})
