@@ -5,25 +5,29 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// mergeTraffic sums traffic entries by UID.
+// mergeTraffic sums traffic entries by UID, preserving first-seen
+// order. Index-map + value slice instead of map[int]*UserTraffic:
+// the pointer version allocated once per UID on every report cycle.
 func mergeTraffic(lists ...[]panel.UserTraffic) []panel.UserTraffic {
-	byUID := make(map[int]*panel.UserTraffic)
-	var order []int
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+	}
+	if total == 0 {
+		return nil
+	}
+	index := make(map[int]int, total)
+	out := make([]panel.UserTraffic, 0, total)
 	for _, list := range lists {
 		for _, t := range list {
-			if e, ok := byUID[t.UID]; ok {
-				e.Upload += t.Upload
-				e.Download += t.Download
+			if i, ok := index[t.UID]; ok {
+				out[i].Upload += t.Upload
+				out[i].Download += t.Download
 			} else {
-				cp := t
-				byUID[t.UID] = &cp
-				order = append(order, t.UID)
+				index[t.UID] = len(out)
+				out = append(out, t)
 			}
 		}
-	}
-	out := make([]panel.UserTraffic, 0, len(order))
-	for _, uid := range order {
-		out = append(out, *byUID[uid])
 	}
 	return out
 }
@@ -59,11 +63,30 @@ func (c *Controller) accumulateDynamicTraffic(fresh []panel.UserTraffic) {
 		return
 	}
 	// Drained traffic is keyed by UID; the accumulator and limiter
-	// are keyed by UUID. If the panel ever lists a UID twice, the
-	// last UUID wins.
-	uuidByUID := make(map[int]string, len(c.userList))
-	for i := range c.userList {
-		uuidByUID[c.userList[i].Id] = c.userList[i].Uuid
+	// are keyed by UUID. Building a UID->UUID map over the whole
+	// user list (thousands) to resolve a handful of drained
+	// entries dominated this path; only build it when the drain is
+	// large enough to amortize. Linear scan keeps the last UUID
+	// for a duplicated UID, matching the map version.
+	var uuidByUID map[int]string
+	if len(fresh) > 32 {
+		uuidByUID = make(map[int]string, len(c.userList))
+		for i := range c.userList {
+			uuidByUID[c.userList[i].Id] = c.userList[i].Uuid
+		}
+	}
+	lookup := func(uid int) (string, bool) {
+		if uuidByUID != nil {
+			uuid, ok := uuidByUID[uid]
+			return uuid, ok
+		}
+		uuid, ok := "", false
+		for i := range c.userList {
+			if c.userList[i].Id == uid {
+				uuid, ok = c.userList[i].Uuid, true
+			}
+		}
+		return uuid, ok
 	}
 	if c.traffic == nil {
 		c.traffic = make(map[string]int64)
@@ -76,7 +99,7 @@ func (c *Controller) accumulateDynamicTraffic(fresh []panel.UserTraffic) {
 		if total <= 0 {
 			continue
 		}
-		uuid, ok := uuidByUID[t.UID]
+		uuid, ok := lookup(t.UID)
 		if !ok || uuid == "" {
 			// User already removed from the list; nothing to limit.
 			continue
@@ -140,10 +163,8 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 			c.mu.Lock()
 			c.pendingTraffic = mergeTraffic(c.pendingTraffic, userTraffic)
 			c.mu.Unlock()
-			log.WithFields(log.Fields{
-				"tag": tag,
-				"err": err,
-			}).Info("Report user traffic failed, will retry")
+			c.logPanelFailureLevel("traffic-report", tag, err,
+				"Report user traffic failed, will retry", log.InfoLevel)
 		} else {
 			log.WithField("tag", tag).Infof("Report %d users traffic", len(userTraffic))
 			log.WithField("tag", tag).Debugf("User traffic: %+v", userTraffic)
@@ -197,10 +218,8 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 				c.mu.Lock()
 				c.pendingOnline = mergeOnlineMaps(c.pendingOnline, data)
 				c.mu.Unlock()
-				log.WithFields(log.Fields{
-					"tag": tag,
-					"err": err,
-				}).Info("Report online users failed, will retry")
+				c.logPanelFailureLevel("online-report", tag, err,
+					"Report online users failed, will retry", log.InfoLevel)
 			} else {
 				log.WithField("tag", tag).Infof("Total %d online users, %d Reported", onlineCount, len(result))
 				log.WithField("tag", tag).Debugf("Online users: %+v", data)

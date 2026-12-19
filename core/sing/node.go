@@ -53,15 +53,52 @@ type HttpupgradeNetworkConfig struct {
 }
 
 func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
-	// Options parsed for another core (e.g. Core=xray but only the sing
-	// core is configured, so the selector falls back to sing) have a nil
-	// SingOptions; use defaults instead of panicking.
+	// Reject a node whose per-protocol struct is missing (illegal
+	// core/protocol combination or a hand-built NodeInfo) instead
+	// of panicking on a nil dereference below.
+	if info == nil || info.Common == nil {
+		return option.Inbound{}, fmt.Errorf("sing core: node %q has no common node info", tag)
+	}
+	switch info.Type {
+	case "vmess", "vless":
+		if info.VAllss == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: %s node %q missing v2ray params", info.Type, tag)
+		}
+	case "shadowsocks":
+		if info.Shadowsocks == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: shadowsocks node %q missing params", tag)
+		}
+	case "trojan":
+		if info.Trojan == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: trojan node %q missing params", tag)
+		}
+	case "tuic":
+		if info.Tuic == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: tuic node %q missing params", tag)
+		}
+	case "anytls":
+		if info.AnyTls == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: anytls node %q missing params", tag)
+		}
+	case "hysteria":
+		if info.Hysteria == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: hysteria node %q missing params", tag)
+		}
+	case "hysteria2":
+		if info.Hysteria2 == nil {
+			return option.Inbound{}, fmt.Errorf("sing core: hysteria2 node %q missing params", tag)
+		}
+	default:
+		return option.Inbound{}, fmt.Errorf("sing core does not support node type %q", info.Type)
+	}
+	// Options parsed for another core have a nil SingOptions; use
+	// defaults instead of panicking.
 	if c.SingOptions == nil {
 		c.SingOptions = conf.NewSingOptions()
 	}
 	addr, err := netip.ParseAddr(c.ListenIP)
 	if err != nil {
-		return option.Inbound{}, fmt.Errorf("the listen ip not vail")
+		return option.Inbound{}, fmt.Errorf("invalid ListenIP %q for sing core: must be an IP address", c.ListenIP)
 	}
 	listen := option.ListenOptions{
 		Listen:      (*badoption.Addr)(&addr),
@@ -85,7 +122,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 	switch info.Security {
 	case panel.Tls:
 		if c.CertConfig == nil {
-			return option.Inbound{}, fmt.Errorf("the CertConfig is not vail")
+			return option.Inbound{}, fmt.Errorf("CertConfig is null for TLS node %q", tag)
 		}
 		switch c.CertConfig.CertMode {
 		case "none", "":

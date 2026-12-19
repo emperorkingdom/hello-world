@@ -78,7 +78,11 @@ func (c *Controller) renewCertTask() error {
 		NodeInfo: c.info,
 	}); err != nil {
 		log.WithField("tag", c.tag).Error("reload after cert renew: add users failed: ", err)
-		c.apiClient.ResetUserEtag()
+		// ResetNodeEtag, not ResetUserEtag: the rebuilt inbound has
+		// zero users, but c.userList already matches the panel, so
+		// a user-list refetch diffs to nothing and never re-adds
+		// them. Forcing a node reload re-adds the full list.
+		c.apiClient.ResetNodeEtag()
 	}
 	return nil
 }

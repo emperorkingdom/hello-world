@@ -2,6 +2,7 @@ package conf
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -24,6 +25,7 @@ func (c *CoreConfig) UnmarshalJSON(b []byte) error {
 	// config nil (selector lowercases for lookup) and panicked in
 	// the core constructor.
 	c.Type = strings.ToLower(strings.TrimSpace(c.Type))
+	c.Name = strings.TrimSpace(c.Name)
 	switch c.Type {
 	case "xray":
 		c.XrayConfig = NewXrayConfig()
@@ -34,6 +36,10 @@ func (c *CoreConfig) UnmarshalJSON(b []byte) error {
 	case "hysteria2":
 		c.Hysteria2Config = NewHysteria2Config()
 		return json.Unmarshal(b, c.Hysteria2Config)
+	default:
+		// Fail at config load with the offending value, like
+		// Options.Core; previously this left all per-core configs
+		// nil and surfaced later as a bare "unknown core type".
+		return fmt.Errorf("unsupported core Type %q: must be xray, sing or hysteria2", c.Type)
 	}
-	return nil
 }

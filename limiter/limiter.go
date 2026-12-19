@@ -240,7 +240,10 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 		}
 	}
 
-	limit := int64(determineSpeedLimit(nodeLimit, userLimit)) * 1000000 / 8 // If you need the Speed limit
+	// Clamp before the Mbps->bytes multiplication: an absurd
+	// config/panel value overflowed int64 into a negative rate,
+	// which the limit>0 check below treated as "unlimited".
+	limit := int64(panel.ClampMbps(determineSpeedLimit(nodeLimit, userLimit))) * 1000000 / 8 // Byte/s
 	if limit > 0 {
 		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
 			if b, ok := v.(*ratelimit.Bucket); ok && int64(b.Rate()) == limit {

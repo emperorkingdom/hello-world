@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/emperorkingdom/hello-world/conf"
@@ -36,6 +37,40 @@ func init() {
 	command.AddCommand(&serverCommand)
 }
 
+// parseLogLevel normalizes a config Log.Level. Case/whitespace
+// variants and the common "warning" spelling previously fell
+// through silently, leaving the level at info while the operator
+// believed debug/error logging was on. Unknown values report
+// ok=false so the caller can warn instead of guessing.
+func parseLogLevel(s string) (log.Level, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "info":
+		return log.InfoLevel, true
+	case "debug":
+		return log.DebugLevel, true
+	case "trace":
+		return log.TraceLevel, true
+	case "warn", "warning":
+		return log.WarnLevel, true
+	case "error":
+		return log.ErrorLevel, true
+	case "fatal":
+		return log.FatalLevel, true
+	case "panic":
+		return log.PanicLevel, true
+	default:
+		return log.InfoLevel, false
+	}
+}
+
+func applyLogLevel(s string) {
+	level, ok := parseLogLevel(s)
+	if !ok {
+		log.WithField("level", s).Warn("unknown Log.Level, using info (want debug/info/warn/error)")
+	}
+	log.SetLevel(level)
+}
+
 func serverHandle(_ *cobra.Command, _ []string) {
 	showVersion()
 	c := conf.New()
@@ -44,16 +79,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithField("err", err).Error("Load config file failed")
 		os.Exit(1)
 	}
-	switch c.LogConfig.Level {
-	case "debug":
-		log.SetLevel(log.DebugLevel)
-	case "info":
-		log.SetLevel(log.InfoLevel)
-	case "warn":
-		log.SetLevel(log.WarnLevel)
-	case "error":
-		log.SetLevel(log.ErrorLevel)
-	}
+	applyLogLevel(c.LogConfig.Level)
 	if c.LogConfig.Output != "" {
 		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {

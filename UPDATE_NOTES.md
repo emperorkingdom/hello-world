@@ -1,6 +1,6 @@
 # V2bX 更新说明（2026-12-19）
 
-> 当前版本 **v0.2.6-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
+> 当前版本 **v0.2.8-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
 
 原仓库：https://github.com/wyx2685/V2bX ，HEAD 71277de（2025-12-03），一年多未更新。
 本次原则：**稳定性压倒一切**。能安全升的升，会破坏功能的坚决不升，并说明原因。
@@ -428,19 +428,107 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   默认解析。一键安装脚本 install.sh 已指向 v0.2.6-wei
   （Release 资产 V2bX-wei-linux-amd64.tar.gz）。
 
-### v0.2.6-wei 生产验证（2026-12-19 晚）
+### v0.2.6-wei 生产验证（2026-12-19 晚，2026-12-19 22:10 按 143 实据补录）
 
-<!-- 待补录：本地源码树与本文件此前未记录生产换版的时刻/用户数/
-     备份路径/实连结果，文档同步时无据可填、未编造。补录时按
-     v0.2.3–v0.2.5 段格式填写以下四项并删除本注释：
-     1. 生产节点换版时刻（CST）与同步用户数；
-     2. 测试用户实连/下载结果，日志有无 error/panic；
-     3. 旧版二进制备份路径（回滚点）；
-     4. V2bX-test 等其他实例是否未动。 -->
 - 发布前验证（已记录，见上两段）：全内核构建 + `go vet` 干净；
   fuzz 五入口合计约 200 万次执行无新崩溃；hy2 面板 DNS 全栈
   实测（假面板 + 假 DNS + sing-box hy2 客户端）命中/未命中/
   失败回退均正确；泄漏长跑约 95 次节点重载 RSS 平台、fd/线程
   恒定、0 panic。面板当前无 DNS 路由下发，生产 hy2 链路为
   零改动路径。
-- 生产换版实测数据：待补录（见上方注释）。
+- 生产香港.3 已换 v0.2.6-wei（2026-12-19 20:33:32 CST 重启，
+  2750 用户同步，节点 86 监听 14452；据 143 journal 与
+  v0.2.5 备份文件时间戳 20:33:32 补录）。20:33–21:43 运行期
+  journal 无 error/warning/panic。旧版备份
+  /usr/local/V2bX/V2bX.bak-v0.2.5-wei-20261219203332。
+  注：该二进制未注入版本号（日志显示 TempVersion）且未 strip
+  （约 146MB），v0.2.7 起恢复 ldflags 版本号 + strip。
+- 待补：v0.2.6 换版当时的测试用户实连/下载记录本地与 143
+  日志均无据（journal 仅启动行），未编造；V2bX-test 未动
+  （其进程自 12:54 起未重启）。
+
+### v0.2.7-wei（2026-12-19 晚）
+
+- ACME 续期 8 类 bug 修复（node/lego.go、node/cert.go、
+  node/task.go、core/hy2/config.go 等）：① issuer-first 全链
+  按 leaf 判断过期/域名，不再误判 CA 证书；② 证书新鲜但私钥
+  缺失/损坏/不匹配、或证书域名与配置不符时改走 fresh Obtain
+  自愈（旧代码报「无需续期」节点一直坏到临期）；③ Renew 域名
+  变更不再为旧域名无限续期；④ ACME 返回不匹配 cert/key 对
+  拒绝落盘；⑤ 写证书失败回滚已换的私钥，磁盘上始终是匹配对，
+  ACME/写失败保留旧文件、运行节点继续用旧证书；⑥ 坏路径
+  （CertFile/KeyFile 不可写等）在烧 ACME order 前校验拒绝；
+  ⑦ DNSEnv 注入持有整个 Obtain/Renew 操作（懒读 env 的
+  provider 在 Present 时仍可见）+ 并发节点隔离、事后恢复，
+  不再泄漏/串扰凭据；⑧ lego 账户文件路径防 Email 含分隔符
+  迁出目录 + 原子保存与损坏恢复。启动时损坏证书对同步
+  re-obtain（否则 AddNode 先失败、续期任务不存在），可加载
+  但已过期不阻塞启动等 ACME。续期成功后重载节点加载新证书，
+  重载 AddNode 失败不 panic；hy2 GetCertificate 失败回退
+  上次好证书。
+- 面板/节点边界一批：hy2 Up/Down Mbps 钳制（ClampMbps，防
+  溢出回绕成不限速）、审计/DNS 规则数量上限、msgpack 与 JSON
+  用户解码等价性测试、fuzz 语料补充（api/panel、conf、
+  core/sing、core/xray、limiter、node）；sing-box snell
+  inbound 用户索引防护；go.mod/go.sum 同步。
+- 生产香港.3 已换 v0.2.7-wei（2026-12-19 21:43:56 CST，
+  2750 用户同步，journal 无 error/warning/panic；v0.2.6 备份
+  /usr/local/V2bX/V2bX.bak-v0.2.6-wei-20261219214356）。
+  代码已推 GitHub master c6485568（21:49 CST 快照，含上述
+  ACME 修复；生产二进制构建于快照前，ACME 修复实际随
+  v0.2.8 进入生产）。install.sh 指向 v0.2.7-wei。V2bX-test
+  未动。待补：v0.2.7 换版当时实连记录无据，未编造。
+
+### v0.2.8-wei（2026-12-19 晚，配置/面板边界 + 性能一批）
+
+- 配置边界：空 Cores/Nodes 启动即报错（旧版打「Nodes started」
+  空转不服务，常见于顶层键拼写错误）；未知 core Type 在配置
+  加载时带值报错、Name 去空白；配置文件/Include 超 10MB
+  明确报错（不再截断成 JSON 解析失败）；嵌套 Include 明确
+  拒绝（旧版静默忽略留下半空节点配置）；SpeedLimit/设备/
+  连接限制钳 [0,1e6]，limiter Mbps→bytes 乘法前钳制（旧版
+  超大值溢出成负速率被当不限速）；Log.Level 大小写/空白/
+  "warning" 归一化，未知值 Warn 并用 info（旧版静默停在
+  info）；conf TestConf_Watch 死等 select{} 修复为有界等待
+  真重载，全包测试可跑；watch 日志改 logrus。
+- 选核/节点组合边界：selector 重复 core 名在构造前检查
+  （旧版构造后才发现、泄漏已建 core）、启动失败回滚已启动
+  core；协议与 core 不匹配（如 vless 节点钉 hysteria2 核）
+  在三核 AddNode 入口明确拒绝（旧版 nil 解引用 panic，
+  hy2 甚至先绑 UDP 端口再崩）；异核 Options 为 nil 用默认
+  选项；重复节点检测按 panel.New 同样方式归一化身份
+  （大小写/尾斜杠/v2ray→vmess/host 大小写），自定义 Name
+  与他人生成 tag 撞车同样拒绝（旧版会删掉对方 limiter
+  拒绝其全部连接）。
+- 面板同步边界：节点配置端点失败不再阻断用户同步（旧版
+  面板间歇 500 时到期/超流量用户一直保留访问）；证书重载
+  失败重置 node etag 而非 user etag（旧版用户列表 diff 为空、
+  重建 inbound 零用户永不补回）；sing hook 拒绝日志限频
+  （logthrottle，防限速用户/扫描器重试刷爆日志，级别保持
+  Error 以免默认级别下不可见）；面板失败日志限频。
+- 性能：msgpack 用户行重复键检查改栈数组线性扫描（免每用户
+  map 分配）、JSON 用户流式解码免整对象拷贝重扫、流量合并
+  改 index-map+值切片、UID→UUID 小批量线性扫描免全表建图、
+  无累积流量时跳过全用户集构建；ReportUserTraffic 请求体
+  显式设 JSON Content-Type。
+- 新增测试：boundary 系列（api/panel、conf、limiter、node）、
+  selector、loglevel、cert_renew_sim（假 ACME+注入时钟模拟
+  续期全路径）、hy2 cert_reload；node lego 真 ACME 测试
+  门控（V2BX_LEGO_TEST）。
+- 验证：全内核 tags 构建 v0.2.8-wei + `go vet ./...` 干净 +
+  全包测试全过（conf TestConf_Watch 已修可跑，node lego 真
+  ACME 门控跳过）。143 独立测试实例（节点 101-107，1502
+  用户/节点）七协议（xray VLESS Reality / hy2 专用核 /
+  sing VMess WS+TLS / Trojan / SS / sing VLESS Reality /
+  sing Hy2）实连各下载 2MB 全通，5 测试用户并发各下载
+  3MB 全通，RSS 约 70MB，日志无 error/panic；测完已停
+  实例并清理客户端配置，V2bX-test 未动。
+- 生产香港.3 已换 v0.2.8-wei（2026-12-19 22:07:52 CST，
+  2750 用户同步；v0.2.7 备份
+  /usr/local/V2bX/V2bX.bak-v0.2.7-wei-20261219220752，
+  失败可回滚）。2 测试用户并发实连各下载 2MB 全通
+  （约 0.63/0.66s），流量/在线上报正常（2 用户），
+  journal 无 error/warning/panic，V2bX-test 未动。
+  install.sh 指向 v0.2.8-wei，包
+  V2bX-wei-linux-amd64.tar.gz SHA256
+  3088f8115123dfb5ee09293c53f6245e3d9d017c5dca8f27a1aabaac4b1d6df0。

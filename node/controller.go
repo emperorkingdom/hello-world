@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/task"
@@ -72,15 +73,18 @@ type Controller struct {
 	renewCertPeriodic         *task.Task
 	dynamicSpeedLimitPeriodic *task.Task
 	onlineIpReportPeriodic    *task.Task
+	// errThrottle rate-limits repeated panel-failure logs.
+	errThrottle *logThrottle
 	*conf.Options
 }
 
 // NewController return a Node controller with default parameters.
 func NewController(server vCore.Core, api *panel.Client, config *conf.Options) *Controller {
 	controller := &Controller{
-		server:    server,
-		Options:   config,
-		apiClient: api,
+		server:      server,
+		Options:     config,
+		apiClient:   api,
+		errThrottle: newLogThrottle(time.Minute),
 	}
 	return controller
 }

@@ -38,6 +38,17 @@ func (n *Hysteria2node) close() error {
 }
 
 func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	// Illegal core combination (single hysteria2 core with e.g. a
+	// vless node, bypassing the selector's protocol check):
+	// getHyConfig dereferences info.Hysteria2 and panicked after
+	// binding the UDP port. Reject before touching anything.
+	if info == nil || info.Type != "hysteria2" || info.Hysteria2 == nil || info.Common == nil {
+		typ := "<nil>"
+		if info != nil {
+			typ = info.Type
+		}
+		return fmt.Errorf("hysteria2 core does not support node type %q", typ)
+	}
 	// Panel DNS routes are applied in getOutboundConfig (dns.go);
 	// unusable entries degrade to the default resolver with warnings
 	// there, never failing the node.

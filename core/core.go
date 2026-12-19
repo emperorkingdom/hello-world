@@ -1,7 +1,9 @@
 package core
 
 import (
-	"errors"
+	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/emperorkingdom/hello-world/conf"
 )
@@ -12,18 +14,18 @@ var (
 
 func NewCore(c []conf.CoreConfig) (Core, error) {
 	if len(c) == 0 {
-		return nil, errors.New("no have vail core")
+		return nil, fmt.Errorf("no cores configured: check the \"Cores\" list")
 	}
 	// multi core
 	if len(c) > 1 {
 		return NewSelector(c)
 	}
 	// one core
-	if f, ok := cores[c[0].Type]; ok {
+	if f, ok := cores[strings.ToLower(strings.TrimSpace(c[0].Type))]; ok {
 		return f(&c[0])
-	} else {
-		return nil, errors.New("unknown core type")
 	}
+	return nil, fmt.Errorf("unknown core type %q (registered: %s)",
+		c[0].Type, strings.Join(RegisteredCore(), ", "))
 }
 
 func RegisterCore(t string, f func(c *conf.CoreConfig) (Core, error)) {
@@ -35,5 +37,6 @@ func RegisteredCore() []string {
 	for k := range cores {
 		cs = append(cs, k)
 	}
+	sort.Strings(cs)
 	return cs
 }

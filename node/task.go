@@ -142,19 +142,18 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo()
 	if err != nil {
-		log.WithFields(log.Fields{
-			"tag": tag,
-			"err": err,
-		}).Error("Get node info failed")
-		return nil
+		// Do not return: a failing config endpoint (intermittent
+		// panel 500) must not block user sync, or expired/over-
+		// traffic users keep access until the config endpoint
+		// recovers. The node change, if any, is retried next cycle
+		// (etag was not committed on error).
+		c.logPanelFailure("node-info", tag, err, "Get node info failed, still syncing users")
+		newN = nil
 	}
 	// get user info
 	newU, err := c.apiClient.GetUserList()
 	if err != nil {
-		log.WithFields(log.Fields{
-			"tag": tag,
-			"err": err,
-		}).Error("Get user list failed")
+		c.logPanelFailure("user-list", tag, err, "Get user list failed")
 		if newN != nil {
 			// Node config change was fetched (etag committed) but
 			// not applied; force re-fetch next cycle or the change
@@ -167,10 +166,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	// block applying node/user changes fetched above.
 	newA, err := c.apiClient.GetUserAlive()
 	if err != nil {
-		log.WithFields(log.Fields{
-			"tag": tag,
-			"err": err,
-		}).Error("Get alive list failed, keeping previous")
+		c.logPanelFailure("alive-list", tag, err, "Get alive list failed, keeping previous")
 		newA = nil
 	}
 	c.mu.Lock()
@@ -336,6 +332,11 @@ func (c *Controller) SpeedChecker() error {
 	defer c.mu.Unlock()
 	cfg := c.LimitConfig.DynamicSpeedLimitConfig
 	if c.closed || c.limiter == nil || !dynamicSpeedLimitConfigValid(cfg) {
+		return nil
+	}
+	if len(c.traffic) == 0 {
+		// Nothing accumulated: skip building the known-user set
+		// over the whole user list on every checker tick.
 		return nil
 	}
 	// Prune accumulated entries for users who left (deleted, uuid

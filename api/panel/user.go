@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 
 	"encoding/json/jsontext"
@@ -338,16 +339,39 @@ func decodeUserMsgpack(dec *msgpack.Decoder) (UserInfo, error) {
 	if n < 0 || n > 1024 {
 		return u, fmt.Errorf("decode user list error: invalid user map size %d", n)
 	}
-	seen := make(map[string]struct{}, min(n, 16))
+	// Duplicate-key check with a stack array + linear scan: a real
+	// row has 4 keys, and a map allocation per user dominated the
+	// msgpack decode allocations. Rows with more keys than the
+	// array fall back to a map seeded from it.
+	var seenArr [16]string
+	seen := seenArr[:0]
+	var seenMap map[string]struct{}
 	for i := 0; i < n; i++ {
 		key, err := dec.DecodeString()
 		if err != nil {
 			return u, fmt.Errorf("decode user list error: %w", err)
 		}
-		if _, dup := seen[key]; dup {
-			return u, fmt.Errorf("decode user list error: duplicate user field %q", key)
+		if seenMap != nil {
+			if _, dup := seenMap[key]; dup {
+				return u, fmt.Errorf("decode user list error: duplicate user field %q", key)
+			}
+			seenMap[key] = struct{}{}
+		} else {
+			for _, k := range seen {
+				if k == key {
+					return u, fmt.Errorf("decode user list error: duplicate user field %q", key)
+				}
+			}
+			if len(seen) == len(seenArr) {
+				seenMap = make(map[string]struct{}, n)
+				for _, k := range seen {
+					seenMap[k] = struct{}{}
+				}
+				seenMap[key] = struct{}{}
+			} else {
+				seen = append(seen, key)
+			}
 		}
-		seen[key] = struct{}{}
 		switch key {
 		case "id":
 			u.Id, err = decodeMsgpackIntField(dec)
@@ -642,16 +666,15 @@ func scanUsersObject(dec *jsontext.Decoder) (users []UserInfo, found bool, err e
 			return nil, false, fmt.Errorf(`decode user list error: expected "users" array`)
 		}
 		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
-			if err != nil {
-				return nil, false, fmt.Errorf("decode user list error: read user object: %w", err)
-			}
-			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, false, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
-			}
 			if len(users) >= maxUsers {
 				return nil, false, fmt.Errorf("decode user list error: more than %d users", maxUsers)
+			}
+			// Stream-decode in place: ReadValue+Unmarshal copied
+			// every user object into a fresh []byte and re-scanned
+			// it, roughly doubling decode allocations.
+			var u UserInfo
+			if err := json.UnmarshalDecode(dec, &u); err != nil {
+				return nil, false, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
 			}
 			users = append(users, u)
 		}
@@ -772,6 +795,10 @@ func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
 	// traffic in its pending buffer and re-reports next cycle.
 	r, err := c.client.R().
 		SetBody(data).
+		// []byte body: resty does not infer a JSON content type
+		// (it sent text/plain), and ForceContentType only controls
+		// response parsing. Set the request header explicitly.
+		SetHeader("Content-Type", "application/json").
 		ForceContentType("application/json").
 		AddRetryCondition(func(_ *resty.Response, _ error) bool { return false }).
 		Post(path)

@@ -1,8 +1,8 @@
 #!/bin/bash
-# V2bX 后端管理脚本（Wei 定制版 v0.2.7-wei）
+# V2bX 后端管理脚本（Wei 定制版 v0.2.8-wei）
 # https://github.com/emperorkingdom/hello-world
 
-DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.7-wei/V2bX-wei-linux-amd64.tar.gz"
+DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.8-wei/V2bX-wei-linux-amd64.tar.gz"
 SCRIPT_URL="https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh"
 INSTALL_DIR="/usr/local/V2bX"
 CONFIG_DIR="/etc/V2bX"

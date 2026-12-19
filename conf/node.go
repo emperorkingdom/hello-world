@@ -2,15 +2,12 @@ package conf
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"encoding/json"
-
-	"github.com/emperorkingdom/hello-world/common/json5"
 )
 
 type NodeConfig struct {
@@ -51,7 +48,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 			if rsp.StatusCode < 200 || rsp.StatusCode >= 300 {
 				return fmt.Errorf("open include file error: http status %d", rsp.StatusCode)
 			}
-			data, err = io.ReadAll(io.LimitReader(json5.NewTrimNodeReader(rsp.Body), 10<<20))
+			data, err = readConfigBytes(rsp.Body)
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
@@ -61,10 +58,20 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 				return fmt.Errorf("open include file error: %s", err)
 			}
 			defer f.Close()
-			data, err = io.ReadAll(io.LimitReader(json5.NewTrimNodeReader(f), 10<<20))
+			data, err = readConfigBytes(f)
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
+		}
+		// A nested Include was silently ignored (only one level is
+		// resolved), leaving a half-empty node config that failed
+		// later with unrelated panel errors. Reject it explicitly.
+		var probe rawNodeConfig
+		if err = json.Unmarshal(data, &probe); err != nil {
+			return fmt.Errorf("unmarshal include file error: %s", err)
+		}
+		if len(probe.Include) != 0 {
+			return fmt.Errorf("nested Include %q is not supported", probe.Include)
 		}
 		err = json.Unmarshal(data, &rn)
 		if err != nil {
@@ -120,6 +127,19 @@ func clampTrafficThreshold(v int64) int64 {
 	}
 }
 
+// clampLimit bounds a Mbps/device/connection limit to
+// [0, 1e6]; 0 means unlimited, matching panel.ClampMbps.
+func clampLimit(v int) int {
+	switch {
+	case v < 0:
+		return 0
+	case v > 1000000:
+		return 1000000
+	default:
+		return v
+	}
+}
+
 type Options struct {
 	Name                   string          `json:"Name"`
 	Core                   string          `json:"Core"`
@@ -151,6 +171,20 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	// into negative thresholds with the same effect.
 	o.ReportMinTraffic = clampTrafficThreshold(o.ReportMinTraffic)
 	o.DeviceOnlineMinTraffic = clampTrafficThreshold(o.DeviceOnlineMinTraffic)
+	// Clamp limit values: a huge SpeedLimit overflowed the
+	// limiter's Mbps->bytes multiplication into a negative rate
+	// (silently unlimited), and negative limits meant "unlimited"
+	// only by accident of the comparisons downstream.
+	o.LimitConfig.SpeedLimit = clampLimit(o.LimitConfig.SpeedLimit)
+	o.LimitConfig.IPLimit = clampLimit(o.LimitConfig.IPLimit)
+	o.LimitConfig.ConnLimit = clampLimit(o.LimitConfig.ConnLimit)
+	if d := o.LimitConfig.DynamicSpeedLimitConfig; d != nil {
+		d.SpeedLimit = clampLimit(d.SpeedLimit)
+	}
+	o.Name = strings.TrimSpace(o.Name)
+	o.CoreName = strings.TrimSpace(o.CoreName)
+	o.ListenIP = strings.TrimSpace(o.ListenIP)
+	o.SendIP = strings.TrimSpace(o.SendIP)
 	o.Core = strings.ToLower(strings.TrimSpace(o.Core))
 	switch o.Core {
 	case "xray":

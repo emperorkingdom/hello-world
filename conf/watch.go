@@ -2,12 +2,12 @@ package conf
 
 import (
 	"fmt"
-	"log"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	log "github.com/sirupsen/logrus"
 )
 
 // Watch reloads the config when the config file (or a DNS file)
@@ -83,23 +83,23 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 				schedule()
 			case <-timerCh:
 				timerCh = nil
-				log.Println("config file changed, reloading...")
+				log.Info("config file changed, reloading...")
 				// Load into a temp first: a broken config must
 				// not wipe the running config or trigger reload.
 				nc := New()
 				if err := nc.LoadFromPath(filePath); err != nil {
-					log.Printf("reload config error, keep old config: %s", err)
+					log.WithField("err", err).Error("reload config error, keep old config")
 					continue
 				}
 				*p = *nc
 				reload()
-				log.Println("reload config success")
+				log.Info("reload config success")
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					return
 				}
 				if err != nil {
-					log.Printf("File watcher error: %s", err)
+					log.WithField("err", err).Error("file watcher error")
 				}
 			}
 		}

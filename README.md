@@ -1,6 +1,6 @@
 # V2bX
 
-> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.6-wei**（2026-12-19）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
+> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.8-wei**（2026-12-19）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
 
 [![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
@@ -10,7 +10,7 @@ A V2board node server based on multi core, modified from XrayR.
 
 **注意：本项目需要搭配[修改版 V2board](https://github.com/wyx2685/v2board)（Xboard 同类面板亦可对接）。**
 
-## 当前版本与内核（v0.2.6-wei）
+## 当前版本与内核（v0.2.8-wei）
 
 | 内核 | 版本 | 说明 |
 |---|---|---|
@@ -68,7 +68,7 @@ wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/inst
 
 脚本打开 **0–17 管理菜单**：0 修改配置；1 安装、2 更新、3 卸载；4 启动、5 停止、6 重启、7 状态、8 日志；9/10 开机自启开关；11 一键 BBR；12 查看版本；13 生成 X25519 密钥；14 升级维护脚本；15 生成配置文件；16 放行所有端口；17 退出。
 
-二进制从 GitHub Release `v0.2.6-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
+二进制从 GitHub Release `v0.2.8-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
 
 ### 手动安装
 
@@ -96,7 +96,7 @@ wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/inst
 
 ```bash
 # 通过 -tags 指定要编译的内核，可选 xray、sing、hysteria2
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/emperorkingdom/hello-world/cmd.version=v0.2.6-wei' -s -w -buildid="
+GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/emperorkingdom/hello-world/cmd.version=v0.2.8-wei' -s -w -buildid="
 ```
 
 ## TODO

@@ -1,7 +1,7 @@
 package hy2
 
 import (
-	"errors"
+	"fmt"
 	"net"
 	"sync"
 
@@ -52,7 +52,7 @@ func (v *V2bX) has(uuid string) bool {
 func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	n, ok := h.getNode(p.Tag)
 	if !ok {
-		return 0, errors.New("the node is not have")
+		return 0, fmt.Errorf("node %q not found", p.Tag)
 	}
 	n.Auth.mutex.Lock()
 	for _, user := range p.Users {

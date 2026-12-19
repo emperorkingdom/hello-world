@@ -28,21 +28,33 @@ type coreEntry struct {
 func NewSelector(c []conf.CoreConfig) (Core, error) {
 	cs := make(map[string]Core, len(c))
 	order := make([]coreEntry, 0, len(c))
+	closeBuilt := func() {
+		for _, e := range order {
+			_ = e.core.Close()
+		}
+	}
 	for _, t := range c {
-		f, ok := cores[strings.ToLower(t.Type)]
+		f, ok := cores[strings.ToLower(strings.TrimSpace(t.Type))]
 		if !ok {
-			return nil, errors.New("unknown core type: " + t.Type)
+			closeBuilt()
+			return nil, fmt.Errorf("unknown core type %q (registered: %s)",
+				t.Type, strings.Join(RegisteredCore(), ", "))
+		}
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			name = strings.ToLower(strings.TrimSpace(t.Type))
+		}
+		// Check the name before constructing: constructors read
+		// files and may bind resources, and a duplicate discovered
+		// afterwards leaked the just-built core.
+		if _, dup := cs[name]; dup {
+			closeBuilt()
+			return nil, fmt.Errorf("duplicate core name %q: set a distinct \"Name\" for each core of the same type", name)
 		}
 		core1, err := f(&t)
 		if err != nil {
+			closeBuilt()
 			return nil, err
-		}
-		name := t.Name
-		if name == "" {
-			name = t.Type
-		}
-		if _, dup := cs[name]; dup {
-			return nil, errors.New("duplicate core name: " + name)
 		}
 		cs[name] = core1
 		order = append(order, coreEntry{name: name, core: core1})
@@ -54,9 +66,14 @@ func NewSelector(c []conf.CoreConfig) (Core, error) {
 }
 
 func (s *Selector) Start() error {
-	for _, e := range s.order {
+	for i, e := range s.order {
 		if err := e.core.Start(); err != nil {
-			return err
+			// Roll back already-started cores instead of leaving
+			// them running with their ports bound.
+			for _, started := range s.order[:i] {
+				_ = started.core.Close()
+			}
+			return fmt.Errorf("start core %q: %w", e.name, err)
 		}
 	}
 	return nil
@@ -113,8 +130,19 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 	var core Core
 	if len(option.CoreName) > 0 {
 		// use name to select core
-		if c, ok := s.cores[option.CoreName]; ok {
-			core = c
+		c, ok := s.cores[option.CoreName]
+		if !ok {
+			names := make([]string, 0, len(s.order))
+			for _, e := range s.order {
+				names = append(names, e.name)
+			}
+			return fmt.Errorf("CoreName %q not found (configured cores: %s)",
+				option.CoreName, strings.Join(names, ", "))
+		}
+		core = c
+		if len(option.Core) > 0 && option.Core != core.Type() {
+			return fmt.Errorf("Core %q conflicts with CoreName %q (a %s core)",
+				option.Core, option.CoreName, core.Type())
 		}
 	} else if len(option.Core) > 0 {
 		// use type to select core; first match in config order
@@ -123,6 +151,14 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 				core = e.core
 				break
 			}
+		}
+		if core == nil {
+			types := make([]string, 0, len(s.order))
+			for _, e := range s.order {
+				types = append(types, e.core.Type())
+			}
+			return fmt.Errorf("Core %q is not configured (configured cores: %s)",
+				option.Core, strings.Join(types, ", "))
 		}
 	} else {
 		// No core specified: deterministic priority by protocol,
@@ -151,7 +187,14 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 		}
 	}
 	if core == nil {
-		return errors.New("the node type is not support")
+		return fmt.Errorf("no configured core supports node type %q", info.Type)
+	}
+	if !isSupported(info.Type, core.Protocols()) {
+		// e.g. Core/CoreName pinning a vless node to the hysteria2
+		// core: that core dereferences its per-protocol node struct
+		// (nil here) and panicked. Reject with the actual mismatch.
+		return fmt.Errorf("core %s does not support node type %q (supports: %s)",
+			core.Type(), info.Type, strings.Join(core.Protocols(), ", "))
 	}
 	if len(option.Core) == 0 {
 		// Parse the flat per-core options for the chosen core.
@@ -188,7 +231,7 @@ func (s *Selector) DelNode(tag string) error {
 func (s *Selector) AddUsers(p *AddUsersParams) (added int, err error) {
 	t, e := s.nodes.Load(p.Tag)
 	if !e {
-		return 0, errors.New("the node is not have")
+		return 0, fmt.Errorf("node %q not found", p.Tag)
 	}
 	return t.(Core).AddUsers(p)
 }
@@ -196,7 +239,7 @@ func (s *Selector) AddUsers(p *AddUsersParams) (added int, err error) {
 func (s *Selector) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	t, e := s.nodes.Load(tag)
 	if !e {
-		return nil, errors.New("the node is not have")
+		return nil, fmt.Errorf("node %q not found", tag)
 	}
 	return t.(Core).GetUserTrafficSlice(tag, reset)
 }

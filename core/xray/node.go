@@ -26,8 +26,29 @@ type DNSConfig struct {
 // partial failure), and if the outbound step fails the inbound added by
 // this call is removed again so no half-built node leaks.
 func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	// Options parsed for another core have a nil XrayOptions (selector
-	// fallback); use defaults instead of panicking downstream.
+	// Illegal core combination (single xray core with e.g. a tuic
+	// node): buildInbound dereferences the per-protocol struct.
+	if info == nil || info.Common == nil {
+		return fmt.Errorf("xray core: node %q has no common node info", tag)
+	}
+	switch info.Type {
+	case "vmess", "vless":
+		if info.VAllss == nil {
+			return fmt.Errorf("xray core: %s node %q missing v2ray params", info.Type, tag)
+		}
+	case "trojan":
+		if info.Trojan == nil {
+			return fmt.Errorf("xray core: trojan node %q missing params", tag)
+		}
+	case "shadowsocks":
+		if info.Shadowsocks == nil {
+			return fmt.Errorf("xray core: shadowsocks node %q missing params", tag)
+		}
+	default:
+		return fmt.Errorf("xray core does not support node type %q (supports: vmess, vless, shadowsocks, trojan)", info.Type)
+	}
+	// Options parsed for another core have a nil XrayOptions; use
+	// defaults instead of panicking downstream.
 	if config.XrayOptions == nil {
 		config.XrayOptions = conf.NewXrayOptions()
 	}
