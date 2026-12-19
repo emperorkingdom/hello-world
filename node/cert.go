@@ -8,10 +8,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
-	"os"
 	"time"
 
 	"github.com/emperorkingdom/hello-world/common/file"
+	vCore "github.com/emperorkingdom/hello-world/core"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -19,20 +19,62 @@ func (c *Controller) renewCertTask() error {
 	c.mu.Lock()
 	tag := c.tag
 	c.mu.Unlock()
-	l, err := NewLego(c.CertConfig)
-	if err != nil {
-		log.WithField("tag", tag).Info("new lego error: ", err)
+	if c.CertConfig == nil {
 		return nil
 	}
-	err = l.RenewCert()
+	l, err := NewLego(c.CertConfig)
 	if err != nil {
-		log.WithField("tag", tag).Info("renew cert error: ", err)
+		log.WithField("tag", tag).Error("new lego error: ", err)
 		return nil
+	}
+	changed, err := l.RenewCert()
+	if err != nil {
+		// Daily task: the next run retries. Log at error level so a
+		// persistently failing renewal is visible before expiry.
+		log.WithField("tag", tag).Error("renew cert error: ", err)
+		return nil
+	}
+	if !changed {
+		return nil
+	}
+	log.WithField("tag", tag).Info("cert renewed, reloading node")
+	// sing/xray read the certificate only when the inbound is
+	// created, so without a reload the renewed cert would never be
+	// served and clients would start failing at the old expiry.
+	// (The hy2 core reloads per handshake; a reload there is a
+	// brief reconnect once per renewal cycle.)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.info == nil {
+		return nil
+	}
+	c.drainTrafficToPending()
+	if err := c.server.DelNode(c.tag); err != nil {
+		log.WithField("tag", c.tag).Error("reload after cert renew: delete node failed: ", err)
+		c.apiClient.ResetNodeEtag()
+		return nil
+	}
+	if err := c.server.AddNode(c.tag, c.info, c.Options); err != nil {
+		log.WithField("tag", c.tag).Error("reload after cert renew: add node failed: ", err)
+		c.apiClient.ResetNodeEtag()
+		return nil
+	}
+	if _, err := c.server.AddUsers(&vCore.AddUsersParams{
+		Tag:      c.tag,
+		Users:    c.userList,
+		NodeInfo: c.info,
+	}); err != nil {
+		log.WithField("tag", c.tag).Error("reload after cert renew: add users failed: ", err)
+		c.apiClient.ResetUserEtag()
 	}
 	return nil
 }
 
 func (c *Controller) requestCert() error {
+	if c.CertConfig == nil {
+		// "CertConfig": null in the config file.
+		return fmt.Errorf("the CertConfig is not vail")
+	}
 	switch c.CertConfig.CertMode {
 	case "none", "":
 	case "file":
@@ -43,7 +85,7 @@ func (c *Controller) requestCert() error {
 		if c.CertConfig.CertFile == "" || c.CertConfig.KeyFile == "" {
 			return fmt.Errorf("cert file path or key file path not exist")
 		}
-		if file.IsExist(c.CertConfig.CertFile) && file.IsExist(c.CertConfig.KeyFile) {
+		if file.IsExist(c.CertConfig.ExpandedCertFile()) && file.IsExist(c.CertConfig.ExpandedKeyFile()) {
 			return nil
 		}
 		l, err := NewLego(c.CertConfig)
@@ -58,13 +100,13 @@ func (c *Controller) requestCert() error {
 		if c.CertConfig.CertFile == "" || c.CertConfig.KeyFile == "" {
 			return fmt.Errorf("cert file path or key file path not exist")
 		}
-		if file.IsExist(c.CertConfig.CertFile) && file.IsExist(c.CertConfig.KeyFile) {
+		if file.IsExist(c.CertConfig.ExpandedCertFile()) && file.IsExist(c.CertConfig.ExpandedKeyFile()) {
 			return nil
 		}
 		err := generateSelfSslCertificate(
 			c.CertConfig.CertDomain,
-			c.CertConfig.CertFile,
-			c.CertConfig.KeyFile)
+			c.CertConfig.ExpandedCertFile(),
+			c.CertConfig.ExpandedKeyFile())
 		if err != nil {
 			return fmt.Errorf("generate self cert error: %s", err)
 		}
@@ -97,14 +139,16 @@ func generateSelfSslCertificate(domain, certPath, keyPath string) error {
 		return err
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-	if err := os.WriteFile(certPath, certPEM, 0644); err != nil {
-		return err
-	}
 	// PKCS#1 bytes need the RSA label; "EC PRIVATE KEY" made some
-	// parsers reject the key. Private key file is 0600.
+	// parsers reject the key. Private key file is 0600, written
+	// atomically (also creates the parent directory and fixes the
+	// permissions of a pre-existing world-readable key file).
 	keyPEM := pem.EncodeToMemory(&pem.Block{
 		Type:  "RSA PRIVATE KEY",
 		Bytes: x509.MarshalPKCS1PrivateKey(key),
 	})
-	return os.WriteFile(keyPath, keyPEM, 0600)
+	if err := writeFileAtomic(keyPath, keyPEM, 0600); err != nil {
+		return err
+	}
+	return writeFileAtomic(certPath, certPEM, 0644)
 }

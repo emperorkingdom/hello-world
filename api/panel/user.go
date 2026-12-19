@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 
+	"github.com/go-resty/resty/v2"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -50,11 +51,19 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 	if err = c.checkResponse(r, path, err); err != nil {
 		return nil, err
 	}
-	userlist := &UserListBody{}
+	// Users must start as an empty (non-nil) slice: a panel that
+	// returns zero users (everyone expired / over traffic) has to be
+	// distinguishable from the 304 "unchanged" case above, which
+	// returns (nil, nil). Returning nil here made the monitor keep
+	// the old user list forever, so expired users were never removed.
+	userlist := &UserListBody{Users: []UserInfo{}}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
 		decoder := msgpack.NewDecoder(r.RawResponse.Body)
 		if err := decoder.Decode(userlist); err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
+		}
+		if userlist.Users == nil {
+			userlist.Users = []UserInfo{}
 		}
 	} else {
 		dec := jsontext.NewDecoder(r.RawResponse.Body)
@@ -70,6 +79,11 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 		tok, err := dec.ReadToken()
 		if err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
+		}
+		if tok.Kind() == 'n' {
+			// "users": null is how some panels encode an empty list.
+			c.userEtag = r.Header().Get("ETag")
+			return userlist.Users, nil
 		}
 		if tok.Kind() != '[' {
 			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
@@ -105,6 +119,12 @@ func (c *Client) GetUserAlive() (map[int]int, error) {
 	if err := json.Unmarshal(r.Body(), alive); err != nil {
 		return nil, nil
 	}
+	if alive.Alive == nil {
+		// {"alive":null} means nobody is online; return an empty map
+		// so stale device counts are cleared instead of kept forever
+		// (nil is reserved for "fetch failed, keep old data").
+		alive.Alive = map[int]int{}
+	}
 	c.AliveMap = alive
 	return alive.Alive, nil
 }
@@ -122,9 +142,15 @@ func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
+	// The push endpoint has no idempotency key: resty's automatic
+	// retry would re-send the same traffic if the panel processed
+	// the first attempt but the response was lost, double-counting
+	// it. Disable retry for this request; the caller keeps failed
+	// traffic in its pending buffer and re-reports next cycle.
 	r, err := c.client.R().
 		SetBody(data).
 		ForceContentType("application/json").
+		AddRetryCondition(func(_ *resty.Response, _ error) bool { return false }).
 		Post(path)
 	err = c.checkResponse(r, path, err)
 	if err != nil {
@@ -138,12 +164,14 @@ func (c *Client) ReportNodeOnlineUsers(data *map[int][]string) error {
 	r, err := c.client.R().
 		SetBody(data).
 		ForceContentType("application/json").
+		AddRetryCondition(func(_ *resty.Response, _ error) bool { return false }).
 		Post(path)
 	err = c.checkResponse(r, path, err)
-
 	if err != nil {
-		return nil
+		// Propagate the failure: returning nil here made the caller
+		// log "online users reported" while the panel was unreachable
+		// (observed during a panel-disconnect test), hiding the outage.
+		return err
 	}
-
 	return nil
 }

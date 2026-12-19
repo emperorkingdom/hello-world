@@ -67,7 +67,7 @@ func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, e
 		return nil, fmt.Errorf("the CertMode cannot be none")
 	default:
 		var certs []tls.Certificate
-		cert, err := tls.LoadX509KeyPair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
+		cert, err := tls.LoadX509KeyPair(config.CertConfig.ExpandedCertFile(), config.CertConfig.ExpandedKeyFile())
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +75,7 @@ func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, e
 		return &server.TLSConfig{
 			Certificates: certs,
 			GetCertificate: func(tlsinfo *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				cert, err := tls.LoadX509KeyPair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
+				cert, err := tls.LoadX509KeyPair(config.CertConfig.ExpandedCertFile(), config.CertConfig.ExpandedKeyFile())
 				return &cert, err
 			},
 		}, nil
@@ -89,7 +89,7 @@ func (n *Hysteria2node) getQUICConfig(config *serverConfig) (*server.QUICConfig,
 	} else if config.QUIC.InitStreamReceiveWindow < 16384 {
 		return nil, fmt.Errorf("QUICConfig.InitialStreamReceiveWindowf must be at least 16384")
 	} else {
-		quic.InitialConnectionReceiveWindow = config.QUIC.InitConnectionReceiveWindow
+		quic.InitialStreamReceiveWindow = config.QUIC.InitStreamReceiveWindow
 	}
 	if config.QUIC.MaxStreamReceiveWindow == 0 {
 		quic.MaxStreamReceiveWindow = defaultStreamReceiveWindow
@@ -160,11 +160,11 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 
 func (n *Hysteria2node) getBandwidthConfig(info *panel.NodeInfo) *server.BandwidthConfig {
 	band := &server.BandwidthConfig{}
-	if info.Hysteria2.UpMbps != 0 {
-		band.MaxTx = (uint64)(info.Hysteria2.UpMbps * Megabyte / 8)
+	if info.Hysteria2.UpMbps > 0 {
+		band.MaxTx = uint64(info.Hysteria2.UpMbps) * Megabyte / 8
 	}
-	if info.Hysteria2.DownMbps != 0 {
-		band.MaxRx = (uint64)(info.Hysteria2.DownMbps * Megabyte / 8)
+	if info.Hysteria2.DownMbps > 0 {
+		band.MaxRx = uint64(info.Hysteria2.DownMbps) * Megabyte / 8
 
 	}
 	return band

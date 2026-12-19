@@ -262,6 +262,12 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	if cm == nil {
 		return nil, fmt.Errorf("decode node params error: empty response")
 	}
+	// Reject an out-of-range port here: cores cast ServerPort to
+	// uint16/uint32, so e.g. 70000 would silently listen on 4464
+	// and a negative value would wrap to a huge port.
+	if cm.ServerPort < 1 || cm.ServerPort > 65535 {
+		return nil, fmt.Errorf("invalid server_port %d from panel", cm.ServerPort)
+	}
 	// parse rules and dns
 	for i := range cm.Routes {
 		var matchs []string

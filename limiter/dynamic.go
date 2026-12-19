@@ -16,8 +16,16 @@ func (l *Limiter) AddDynamicSpeedLimit(tag string, userInfo *panel.UserInfo, lim
 	return nil
 }
 
-// determineSpeedLimit returns the minimum non-zero rate
+// determineSpeedLimit returns the minimum non-zero rate.
+// Negative values (malformed panel/config data) are treated as
+// "no limit" for that side instead of cancelling the other side.
 func determineSpeedLimit(limit1, limit2 int) (limit int) {
+	if limit1 < 0 {
+		limit1 = 0
+	}
+	if limit2 < 0 {
+		limit2 = 0
+	}
 	if limit1 == 0 || limit2 == 0 {
 		if limit1 > limit2 {
 			return limit1

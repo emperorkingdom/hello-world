@@ -20,6 +20,26 @@ func New() *Node {
 
 func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
 	n.controllers = nil
+	// Reject duplicate node identities up front: two controllers
+	// with the same tag (same custom Name, or same panel
+	// host/type/id) overwrite each other's limiter and core node,
+	// cross-attributing users and traffic.
+	seenName := make(map[string]bool)
+	seenPanel := make(map[string]bool)
+	for i := range nodes {
+		if name := nodes[i].Options.Name; name != "" {
+			if seenName[name] {
+				return fmt.Errorf("duplicate node Name %q in config", name)
+			}
+			seenName[name] = true
+		}
+		key := fmt.Sprintf("%s|%s|%d", nodes[i].ApiConfig.APIHost,
+			nodes[i].ApiConfig.NodeType, nodes[i].ApiConfig.NodeID)
+		if seenPanel[key] {
+			return fmt.Errorf("duplicate node config for %s", key)
+		}
+		seenPanel[key] = true
+	}
 	for i := range nodes {
 		p, err := panel.New(&nodes[i].ApiConfig)
 		if err != nil {

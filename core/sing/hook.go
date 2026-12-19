@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -47,7 +48,7 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 		conn = rate.NewConnRateLimiter(conn, b)
 	}
 	if l != nil {
-		destStr := m.Destination.AddrString()
+		destStr := destinationString(m.Destination)
 		protocol := m.Protocol
 		if l.CheckDomainRule(destStr) {
 			log.Error(fmt.Sprintf(
@@ -93,7 +94,7 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 		conn = rate.NewPacketConnRateLimiter(conn, b)
 	}
 	if l != nil {
-		destStr := m.Destination.AddrString()
+		destStr := destinationString(m.Destination)
 		protocol := m.Destination.Network()
 		if l.CheckDomainRule(destStr) {
 			log.Error(fmt.Sprintf(
@@ -122,4 +123,15 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 
 func (h *HookServer) RoutedFlow(_ context.Context, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
 	return nil
+}
+
+// destinationString returns the bare domain or IP without the port,
+// matching the xray dispatcher's rule input. AddrString() appends
+// ":port", which made anchored panel rules like `example\.com$`
+// never match on the sing core.
+func destinationString(d M.Socksaddr) string {
+	if d.Fqdn != "" {
+		return d.Fqdn
+	}
+	return d.Addr.String()
 }

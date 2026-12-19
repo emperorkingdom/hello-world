@@ -232,3 +232,56 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   race 定向测试全过（全量挂起主因 conf TestConf_Watch select{}
   死等 + 冷缓存编译撑爆 /tmp，非代码问题）。
 - 测试节点 101-107（测试4-*，隐藏）保留；生产换版见下。
+
+### v0.2.3-wei（2026-12-19 傍晚，三路排查修复）
+
+- **P0：xray Shadowsocks 2022 密钥长度**（core/xray/inbound.go）：
+  SS2022 方法的 server key 按方法要求长度派生/校验，修复此前
+  长度不符导致 xray SS2022 节点无法正常建立的问题（含单测）。
+- **在线上报错误透传 + 上报移出锁**（api/panel/user.go、node/user.go）：
+  ReportNodeOnlineUsers 失败不再被吞、错误向上透传；上报网络调用
+  移出用户锁，避免面板慢响应时长时间持锁阻塞用户同步（含单测）。
+- **用户全到期不删除**：节点用户列表变空（全部到期/被删）时正确
+  清空内核用户，不再残留旧用户可继续连接。
+- **证书续期重载**：ACME 续期后触发节点重载加载新证书；证书路径
+  展开（~ 等）；私钥原子写（临时文件+rename），避免写一半损坏。
+- **xray 空 settings panic**：节点 settings 为空/缺字段时不再 panic。
+- **SS uid 串号**：Shadowsocks 用户标识映射修复，避免多用户流量/
+  在线串到他人。
+- **DelNode 幂等**：重复删除不存在的节点视为成功，节点重载中途
+  失败重试不再卡死；DelUsers 对已删节点同样幂等。
+- **流量上报防双计**：上报失败/重试路径防重复计数。
+- **hy2 审计规则**：hysteria2 核心域名审计规则接通，命中规则的
+  连接被断开（此前 hy2 不执行审计）。
+- **多开冲突**：同 tag 节点重复 AddNode 明确报错，不再静默合并
+  用户到第一个节点；核心名重复配置启动时报错。
+- **limiter / config 校验 / 泄漏修复**：limiter 并发与 bucket
+  生命周期、config 字段校验（核心类型/节点配置非法值启动报错
+  而非运行时 panic）、连接与 goroutine 泄漏修复一批（含新单测：
+  api/panel、node、limiter、conf、core/xray、common/rate）。
+- **vmess 默认选核改 sing 优先**（core/selector.go）：新版 xray
+  拒绝 VMess security=auto，sing 正常；未指定 Core/CoreName 的
+  vmess 节点默认走 sing，xray 为回退。vless/trojan/shadowsocks
+  仍 xray 优先、hysteria2 仍专用核优先。配置里显式指定 Core
+  的节点不受影响。
+- 验证（2026-12-19 傍晚，143 独立测试实例，生产与 V2bX-test 未动）：
+  全内核构建 + `go vet` 干净；新单测全过，定向 race
+  （api/panel、node、limiter、core/xray、common/counter、
+  common/rate）全过。11 节点同实例启动（测试4 101-107 +
+  测试A xray Trojan/SS/SS2022 113-115 + 新建 0 用户节点 116，
+  group 无用户，正常监听）：xray VLESS Reality、hy2 专用核、
+  vmess（未指定 Core，默认 sing，实连通）、sing Trojan/SS/
+  VLESS Reality/Hy2、xray Trojan/SS、**xray SS2022
+  （2022-blake3-aes-128-gcm）实连 + 1MB 下载通**（P0 修复验证，
+  旧版 bad key 崩进程）。5 用户并发下载 2-6MB，面板流量分别
+  上报误差 <0.3%、无串号。hy2 审计：面板 block 路由
+  speed.cloudflare.com 后 hy2 专用核断连（curl 失败 + 日志
+  access domain reject by rule），example.com 正常；撤路由恢复。
+  证书重载：换新自签证书文件 + 面板改端口触发节点重载后，
+  Trojan 节点改监听新端口并出示新证书（指纹变更确认）；
+  ACME 每日续期任务本身未等满周期实测，续期后重载走同一
+  DelNode/AddNode/AddUsers 路径。日志无 panic。
+- 生产香港.3 已换 v0.2.3-wei（2026-12-19 18:03 CST，2750 用户
+  同步，2 测试用户实连 2MB 下载全通，日志无 error/panic；
+  v0.2.2 备份 /usr/local/V2bX/V2bX.bak-v0.2.2-wei-20261219180320）。
+  测试节点 116（测试5-0用户SS，隐藏）保留。

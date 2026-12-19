@@ -1,7 +1,6 @@
 package node
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 
@@ -65,9 +64,9 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
-	}
+	// Zero users is legitimate (all expired / over traffic): start
+	// the node anyway so users who subscribe later are picked up by
+	// the monitor instead of the node staying down until restart.
 	c.aliveMap, err = c.apiClient.GetUserAlive()
 	if err != nil {
 		return fmt.Errorf("failed to get user alive list: %s", err)
@@ -120,6 +119,20 @@ func (c *Controller) Close() error {
 	// Mark closed first: a task goroutine that is still fetching from
 	// the panel must not resurrect the node once it acquires mu.
 	c.closed = true
+	// Best-effort final traffic report: without it, everything since
+	// the last push (plus any pending retry buffer) is lost on every
+	// shutdown and config reload.
+	c.drainTrafficToPending()
+	if len(c.pendingTraffic) > 0 {
+		if err := c.apiClient.ReportUserTraffic(c.pendingTraffic); err != nil {
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Error("final traffic report on close failed")
+		} else {
+			c.pendingTraffic = nil
+		}
+	}
 	limiter.DeleteLimiter(c.tag)
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()

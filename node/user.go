@@ -39,33 +39,44 @@ func (c *Controller) drainTrafficToPending() {
 }
 
 func (c *Controller) reportUserTrafficTask() (err error) {
-	// Serialize with nodeInfoMonitor: both touch pendingTraffic, tag
-	// and limiter, and the monitor drains traffic into pending while
-	// deleting users/nodes.
+	// Snapshot the traffic to report under mu (nodeInfoMonitor drains
+	// into pendingTraffic under the same lock), but do the panel
+	// network calls WITHOUT holding mu: with a hanging panel each
+	// request can take Timeout*(retries+1), and holding mu that long
+	// blocks user sync, node reload and Close for minutes. Traffic
+	// drained by the monitor while a report is in flight lands in
+	// pendingTraffic and is merged into the next report; a failed
+	// report merges its snapshot back into pendingTraffic.
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	drained, _ := c.server.GetUserTrafficSlice(c.tag, true)
 	userTraffic := mergeTraffic(c.pendingTraffic, drained)
 	c.pendingTraffic = nil
+	tag := c.tag
+	lim := c.limiter
+	minTraffic := c.Options.DeviceOnlineMinTraffic
+	c.mu.Unlock()
 	if len(userTraffic) > 0 {
 		err = c.apiClient.ReportUserTraffic(userTraffic)
 		if err != nil {
 			// Keep for next report instead of dropping drained traffic.
-			c.pendingTraffic = userTraffic
+			c.mu.Lock()
+			c.pendingTraffic = mergeTraffic(c.pendingTraffic, userTraffic)
+			c.mu.Unlock()
 			log.WithFields(log.Fields{
-				"tag": c.tag,
+				"tag": tag,
 				"err": err,
 			}).Info("Report user traffic failed, will retry")
 		} else {
-			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
-			log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)
+			log.WithField("tag", tag).Infof("Report %d users traffic", len(userTraffic))
+			log.WithField("tag", tag).Debugf("User traffic: %+v", userTraffic)
 		}
 	}
 
-	if onlineDevice, err := c.limiter.GetOnlineDevice(); err != nil {
+	if onlineDevice, err := lim.GetOnlineDevice(); err != nil {
 		log.Print(err)
 	} else if len(*onlineDevice) > 0 {
 		// Only report user has traffic > 100kb to allow ping test
@@ -73,7 +84,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		var nocountUID = make(map[int]struct{})
 		for _, traffic := range userTraffic {
 			total := traffic.Upload + traffic.Download
-			if total < int64(c.Options.DeviceOnlineMinTraffic*1000) {
+			if total < int64(minTraffic*1000) {
 				nocountUID[traffic.UID] = struct{}{}
 			}
 		}
@@ -89,12 +100,12 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		}
 		if err = c.apiClient.ReportNodeOnlineUsers(&data); err != nil {
 			log.WithFields(log.Fields{
-				"tag": c.tag,
+				"tag": tag,
 				"err": err,
 			}).Info("Report online users failed")
 		} else {
-			log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
-			log.WithField("tag", c.tag).Debugf("Online users: %+v", data)
+			log.WithField("tag", tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
+			log.WithField("tag", tag).Debugf("Online users: %+v", data)
 		}
 	}
 

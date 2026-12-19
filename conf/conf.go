@@ -33,7 +33,7 @@ func (p *Conf) LoadFromPath(filePath string) error {
 	defer f.Close()
 
 	reader := json5.NewTrimNodeReader(f)
-	data, err := io.ReadAll(reader)
+	data, err := io.ReadAll(io.LimitReader(reader, 10<<20))
 	if err != nil {
 		return fmt.Errorf("read config file error: %s", err)
 	}

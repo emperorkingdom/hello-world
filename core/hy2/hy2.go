@@ -30,6 +30,9 @@ func init() {
 }
 
 func New(c *conf.CoreConfig) (vCore.Core, error) {
+	if c.Hysteria2Config == nil {
+		c.Hysteria2Config = conf.NewHysteria2Config()
+	}
 	loglever := "error"
 	if c.Hysteria2Config.LogConfig.Level != "" {
 		loglever = c.Hysteria2Config.LogConfig.Level

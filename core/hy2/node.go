@@ -1,7 +1,6 @@
 package hy2
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -107,7 +106,9 @@ func (h *Hysteria2) DelNode(tag string) error {
 	}
 	h.mu.Unlock()
 	if !ok {
-		return errors.New("the node is not have")
+		// Idempotent like sing/xray: a reload retry after a
+		// partially completed delete must not get stuck.
+		return nil
 	}
 	return n.close()
 }

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +33,21 @@ type Client struct {
 }
 
 func New(c *conf.ApiConfig) (*Client, error) {
+	// Validate up front: a scheme-less ApiHost or a malformed
+	// ApiSendIP otherwise fails (or silently binds the wildcard
+	// address, since ParseIP returns nil) on every request.
+	if u, err := url.Parse(c.APIHost); err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid ApiHost %q: must be http(s)://host", c.APIHost)
+	}
 	var client *resty.Client
 	if c.APISendIP != "" {
+		ip := net.ParseIP(c.APISendIP)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid ApiSendIP %q", c.APISendIP)
+		}
 		client = resty.NewWithLocalAddr(&net.TCPAddr{
-			IP: net.ParseIP(c.APISendIP),
+			IP: ip,
 		})
 	} else {
 		client = resty.New()
@@ -48,9 +61,10 @@ func New(c *conf.ApiConfig) (*Client, error) {
 	client.OnError(func(req *resty.Request, err error) {
 		var v *resty.ResponseError
 		if errors.As(err, &v) {
-			// v.Response contains the last response from the server
-			// v.Err contains the original error
-			logrus.Error(v.Err)
+			// The error string contains the request URL, which
+			// carries the panel token as a query parameter; do not
+			// write it to the log.
+			logrus.Error(redactToken(v.Err.Error()))
 		}
 	})
 	client.SetBaseURL(c.APIHost)
@@ -99,4 +113,10 @@ func (c *Client) ResetNodeEtag() {
 // ResetUserEtag forces the next GetUserList to re-fetch.
 func (c *Client) ResetUserEtag() {
 	c.userEtag = ""
+}
+
+var tokenRe = regexp.MustCompile(`token=[^&\s]*`)
+
+func redactToken(s string) string {
+	return tokenRe.ReplaceAllString(s, "token=***")
 }

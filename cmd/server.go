@@ -75,7 +75,9 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithField("err", err).Error("Start core failed")
 		os.Exit(1)
 	}
-	defer vc.Close()
+	// Close whichever core is current at exit (reload replaces vc;
+	// a plain defer vc.Close() would capture the original core).
+	defer func() { _ = vc.Close() }()
 	log.Info("Core ", vc.Type(), " started")
 	nodes := node.New()
 	err = nodes.Start(c.NodeConfig, vc)
@@ -92,23 +94,25 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			err = vc.Close()
 			if err != nil {
 				log.WithField("err", err).Error("Restart node failed")
-				return
 			}
 			vc, err = vCore.NewCore(c.CoresConfig)
 			if err != nil {
-				log.WithField("err", err).Error("New core failed")
-				return
+				// Old core/nodes are already closed; exiting lets
+				// systemd restart with the new config instead of
+				// the process idling with no nodes running.
+				log.WithField("err", err).Error("New core failed, exiting for restart")
+				os.Exit(1)
 			}
 			err = vc.Start()
 			if err != nil {
-				log.WithField("err", err).Error("Start core failed")
-				return
+				log.WithField("err", err).Error("Start core failed, exiting for restart")
+				os.Exit(1)
 			}
 			log.Info("Core ", vc.Type(), " restarted")
 			err = nodes.Start(c.NodeConfig, vc)
 			if err != nil {
-				log.WithField("err", err).Error("Run nodes failed")
-				return
+				log.WithField("err", err).Error("Run nodes failed, exiting for restart")
+				os.Exit(1)
 			}
 			log.Info("Nodes restarted")
 			runtime.GC()
@@ -125,5 +129,8 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		osSignals := make(chan os.Signal, 1)
 		signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
 		<-osSignals
+		// Close nodes first so controllers can drain and report
+		// their final traffic before the core goes away.
+		nodes.Close()
 	}
 }

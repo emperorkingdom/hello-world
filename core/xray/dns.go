@@ -16,6 +16,12 @@ import (
 
 func updateDNSConfig(node *panel.NodeInfo) (err error) {
 	dnsPath := os.Getenv("XRAY_DNS_PATH")
+	if dnsPath == "" && (len(node.RawDNS.DNSJson) != 0 || len(node.RawDNS.DNSMap) != 0) {
+		// Panel sent DNS routes but no DnsConfigPath is configured:
+		// degrade to default DNS instead of failing the whole node.
+		log.Warn("panel DNS routes ignored: XrayConfig.DnsConfigPath not set")
+		return nil
+	}
 	if len(node.RawDNS.DNSJson) != 0 {
 		var prettyJSON bytes.Buffer
 		if err := json.Indent(&prettyJSON, node.RawDNS.DNSJson, "", " "); err != nil {

@@ -72,6 +72,15 @@ func parseConnectionConfig(c *conf.XrayConnectionConfig) (policy *coreConf.Polic
 }
 
 func getCore(c *conf.XrayConfig) (*core.Instance, error) {
+	if c == nil {
+		c = conf.NewXrayConfig()
+	}
+	if c.LogConfig == nil {
+		c.LogConfig = conf.NewXrayConfig().LogConfig
+	}
+	if c.ConnectionConfig == nil {
+		c.ConnectionConfig = conf.NewXrayConfig().ConnectionConfig
+	}
 	os.Setenv("XRAY_LOCATION_ASSET", c.AssetPath)
 	// Log Config
 	coreLogConfig := &coreConf.LogConfig{
@@ -81,7 +90,8 @@ func getCore(c *conf.XrayConfig) (*core.Instance, error) {
 	}
 	// DNS config
 	coreDnsConfig := &coreConf.DNSConfig{}
-	os.Setenv("XRAY_DNS_PATH", "")
+	// Only set XRAY_DNS_PATH when this core has one; clearing it
+	// here broke DNS watching when several cores are configured.
 	if c.DnsConfigPath != "" {
 		data, err := os.ReadFile(c.DnsConfigPath)
 		if err != nil {

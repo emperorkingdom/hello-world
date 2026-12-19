@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 	"time"
 
 	"encoding/json"
@@ -32,7 +31,7 @@ type Lego struct {
 }
 
 func NewLego(config *conf.CertConfig) (*Lego, error) {
-	user, err := NewLegoUser(path.Join(path.Dir(config.CertFile),
+	user, err := NewLegoUser(path.Join(path.Dir(config.ExpandedCertFile()),
 		"user",
 		fmt.Sprintf("user-%s.json", config.Email)),
 		config.Email)
@@ -106,22 +105,36 @@ func (l *Lego) CreateCert() (err error) {
 	return nil
 }
 
-func (l *Lego) RenewCert() error {
-	file, err := os.ReadFile(l.parseParams(l.config.CertFile))
+// RenewCert renews the certificate if it expires within 30 days and
+// reports whether the files on disk changed (the caller must reload
+// the node then; sing/xray only read the cert at inbound creation).
+// A missing or corrupt cert/key falls back to a fresh Obtain instead
+// of failing every daily retry forever.
+func (l *Lego) RenewCert() (bool, error) {
+	file, err := os.ReadFile(l.config.ExpandedCertFile())
 	if err != nil {
-		return fmt.Errorf("read cert file error: %s", err)
+		if err := l.CreateCert(); err != nil {
+			return false, fmt.Errorf("read cert file error, re-obtain failed: %s", err)
+		}
+		return true, nil
 	}
 	need, err := l.CheckCert(file)
 	if err != nil {
-		return fmt.Errorf("check cert error: %s", err)
+		if err := l.CreateCert(); err != nil {
+			return false, fmt.Errorf("check cert error, re-obtain failed: %s", err)
+		}
+		return true, nil
 	}
 	if !need {
-		return nil
+		return false, nil
 	}
 	// Renew needs the existing private key; without it lego fails.
-	keyPEM, err := os.ReadFile(l.parseParams(l.config.KeyFile))
+	keyPEM, err := os.ReadFile(l.config.ExpandedKeyFile())
 	if err != nil {
-		return fmt.Errorf("read key file error: %s", err)
+		if err := l.CreateCert(); err != nil {
+			return false, fmt.Errorf("read key file error, re-obtain failed: %s", err)
+		}
+		return true, nil
 	}
 	res, err := l.client.Certificate.Renew(certificate.Resource{
 		Domain:      l.config.CertDomain,
@@ -129,13 +142,13 @@ func (l *Lego) RenewCert() error {
 		PrivateKey:  keyPEM,
 	}, true, false, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	err = l.writeCert(res)
 	if err != nil {
-		return fmt.Errorf("write certificate error: %s", err)
+		return false, fmt.Errorf("write certificate error: %s", err)
 	}
-	return nil
+	return true, nil
 }
 
 func (l *Lego) CheckCert(file []byte) (bool, error) {
@@ -149,29 +162,52 @@ func (l *Lego) CheckCert(file []byte) (bool, error) {
 	}
 	return true, nil
 }
-func (l *Lego) parseParams(path string) string {
-	r := strings.NewReplacer("{domain}", l.config.CertDomain,
-		"{email}", l.config.Email)
-	return r.Replace(path)
+
+// writeFileAtomic writes via a temp file in the same directory plus
+// rename, so a crash or a concurrent reader (hy2 reloads the cert on
+// every handshake) never sees a truncated file. The temp file is
+// created with the final permissions, which also fixes an existing
+// key file that was created world-readable earlier (os.WriteFile's
+// perm argument is ignored for existing files).
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if err := checkPath(path); err != nil {
+		return fmt.Errorf("check path error: %s", err)
+	}
+	tmp, err := os.CreateTemp(pathDir(path), ".v2bx-cert-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
+
+func pathDir(p string) string {
+	if d := path.Dir(p); d != "" {
+		return d
+	}
+	return "."
+}
+
 func (l *Lego) writeCert(certificates *certificate.Resource) error {
-	err := checkPath(l.config.CertFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.CertFile), certificates.Certificate, 0644)
-	if err != nil {
+	// Key first, then cert: if the second rename fails the old cert
+	// still pairs with... neither order is fully atomic across two
+	// files, but each file is never truncated in place.
+	if err := writeFileAtomic(l.config.ExpandedKeyFile(), certificates.PrivateKey, 0600); err != nil {
 		return err
 	}
-	err = checkPath(l.config.KeyFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0600)
-	if err != nil {
-		return err
-	}
-	return nil
+	return writeFileAtomic(l.config.ExpandedCertFile(), certificates.Certificate, 0644)
 }
 
 type User struct {
@@ -262,12 +298,17 @@ func (u *User) Save(path string) error {
 	}
 	u.KeyEncoded = encoded
 	defer func() { u.KeyEncoded = "" }()
-	// Contains the account private key: 0600.
+	// Contains the account private key: 0600. Chmod explicitly:
+	// OpenFile's perm is ignored when the file already exists with
+	// looser permissions.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if err := f.Chmod(0600); err != nil {
+		return err
+	}
 	if err := json.NewEncoder(f).Encode(u); err != nil {
 		return fmt.Errorf("marshal json error: %s", err)
 	}

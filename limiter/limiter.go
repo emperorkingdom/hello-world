@@ -182,18 +182,18 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 		uid = u.UID
 		expired := u.ExpireTime < time.Now().Unix() && u.ExpireTime != 0
 		if expired {
-			if u.SpeedLimit != 0 {
-				userLimit = u.SpeedLimit
-				u.DynamicSpeedLimit = 0
-				u.ExpireTime = 0
-			}
+			// Dynamic limit expired: clear it and fall back to the
+			// static limit. (Previously the whole UserLimitInfo was
+			// deleted when there was no static limit, rejecting the
+			// user on every later connection until the next user
+			// list change.)
+			u.DynamicSpeedLimit = 0
+			u.ExpireTime = 0
+			userLimit = u.SpeedLimit
 		} else {
 			userLimit = determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
 		}
 		u.mu.Unlock()
-		if expired && u.SpeedLimit == 0 {
-			l.UserLimitInfo.Delete(taguuid)
-		}
 	} else {
 		return nil, true
 	}
@@ -239,13 +239,18 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 
 	limit := int64(determineSpeedLimit(nodeLimit, userLimit)) * 1000000 / 8 // If you need the Speed limit
 	if limit > 0 {
-		Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
-		if v, ok := l.SpeedLimiter.LoadOrStore(taguuid, Bucket); ok {
-			return v.(*ratelimit.Bucket), false
-		} else {
-			l.SpeedLimiter.Store(taguuid, Bucket)
-			return Bucket, false
+		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
+			if b, ok := v.(*ratelimit.Bucket); ok && int64(b.Rate()) == limit {
+				return b, false
+			}
+			// Rate changed (dynamic limit applied/expired, node
+			// limit edited): replace the bucket, otherwise the old
+			// rate would apply forever. Live connections keep the
+			// old bucket until they reconnect.
 		}
+		Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
+		l.SpeedLimiter.Store(taguuid, Bucket)
+		return Bucket, false
 	} else {
 		return nil, false
 	}

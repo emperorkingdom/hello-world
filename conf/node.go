@@ -61,7 +61,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 				return fmt.Errorf("open include file error: %s", err)
 			}
 			defer f.Close()
-			data, err = io.ReadAll(json5.NewTrimNodeReader(f))
+			data, err = io.ReadAll(io.LimitReader(json5.NewTrimNodeReader(f), 10<<20))
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
@@ -129,6 +129,10 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if o.CertConfig != nil {
+		o.CertConfig.CertMode = strings.ToLower(strings.TrimSpace(o.CertConfig.CertMode))
+	}
+	o.Core = strings.ToLower(strings.TrimSpace(o.Core))
 	switch o.Core {
 	case "xray":
 		o.XrayOptions = NewXrayOptions()
@@ -139,9 +143,13 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	case "hysteria2":
 		o.RawOptions = data
 		return nil
-	default:
-		o.Core = ""
+	case "":
 		o.RawOptions = data
+	default:
+		// A typo'd Core previously fell back to the selector's
+		// priority core silently, running the node on the wrong
+		// kernel. Fail loudly at config load instead.
+		return fmt.Errorf("unsupported Core %q: must be xray, sing or hysteria2", o.Core)
 	}
 	return nil
 }

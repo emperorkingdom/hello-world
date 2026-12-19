@@ -40,7 +40,9 @@ type GeoLoader struct {
 
 func (l *GeoLoader) shouldDownload(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
+		// NotExist or any other stat failure: try to download
+		// (info is nil here; dereferencing it panicked).
 		return true
 	}
 	if info.Size() == 0 {
@@ -58,12 +60,21 @@ func (l *GeoLoader) shouldDownload(filename string) bool {
 func (l *GeoLoader) downloadAndCheck(filename, url string, checkFunc func(filename string) error) error {
 	l.geoDownloadFunc(filename, url)
 
-	resp, err := http.Get(url)
+	// Bounded download: http.Get has no timeout, so a hung CDN
+	// blocked AddNode (and the whole node start) forever, and an
+	// error page / unbounded body would fill the disk.
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(url)
 	if err != nil {
 		l.geoDownloadErrFunc(err)
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		err := fmt.Errorf("download %s: http status %d", url, resp.StatusCode)
+		l.geoDownloadErrFunc(err)
+		return err
+	}
 
 	f, err := os.CreateTemp(".", geoDlTmpPattern)
 	if err != nil {
@@ -72,7 +83,7 @@ func (l *GeoLoader) downloadAndCheck(filename, url string, checkFunc func(filena
 	}
 	defer os.Remove(f.Name())
 
-	_, err = io.Copy(f, resp.Body)
+	_, err = io.Copy(f, io.LimitReader(resp.Body, 256<<20))
 	if err != nil {
 		f.Close()
 		l.geoDownloadErrFunc(err)

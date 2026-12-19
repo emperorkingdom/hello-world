@@ -23,7 +23,10 @@ func (c *Client) checkResponse(res *resty.Response, path string, err error) erro
 	}
 	if res.StatusCode() >= 400 {
 		body := res.Body()
-		return fmt.Errorf("request %s failed: %s", c.assembleURL(path), string(body))
+		if len(body) > 512 {
+			body = body[:512]
+		}
+		return fmt.Errorf("request %s failed: status %d: %s", c.assembleURL(path), res.StatusCode(), string(body))
 	}
 	return nil
 }

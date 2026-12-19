@@ -26,19 +26,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
-	if node.Security == panel.Tls {
-		switch c.CertConfig.CertMode {
-		case "none", "", "file", "self":
-		default:
-			c.renewCertPeriodic = &task.Task{
-				Interval: time.Hour * 24,
-				Execute:  c.renewCertTask,
-			}
-			log.WithField("tag", c.tag).Info("Start renew cert")
-			// delay to start renewCert
-			_ = c.renewCertPeriodic.Start(true)
-		}
-	}
+	c.ensureRenewCertTask(node)
 	if c.LimitConfig.EnableDynamicSpeedLimit && c.LimitConfig.DynamicSpeedLimitConfig != nil {
 		c.traffic = make(map[string]int64)
 		c.dynamicSpeedLimitPeriodic = &task.Task{
@@ -47,6 +35,27 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		}
 		log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
 	}
+}
+
+// ensureRenewCertTask starts the daily cert renewal task if the node
+// uses TLS with an ACME cert mode and the task is not running yet.
+// Called at startup and on every node change: previously a node that
+// switched from reality/none to TLS (or whose cert mode needs ACME)
+// after startup never got a renewal task and its cert expired.
+func (c *Controller) ensureRenewCertTask(node *panel.NodeInfo) {
+	if c.renewCertPeriodic != nil || node.Security != panel.Tls || c.CertConfig == nil {
+		return
+	}
+	switch c.CertConfig.CertMode {
+	case "none", "", "file", "self":
+		return
+	}
+	c.renewCertPeriodic = &task.Task{
+		Interval: time.Hour * 24,
+		Execute:  c.renewCertTask,
+	}
+	log.WithField("tag", c.tag).Info("Start renew cert")
+	_ = c.renewCertPeriodic.Start(true)
 }
 
 func (c *Controller) nodeInfoMonitor() (err error) {
@@ -167,6 +176,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			c.apiClient.ResetNodeEtag()
 			return nil
 		}
+		c.ensureRenewCertTask(newN)
 		// Check interval
 		if c.nodeInfoMonitorPeriodic.GetInterval() != newN.PullInterval &&
 			newN.PullInterval != 0 {
@@ -185,8 +195,10 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		return nil
 	}
 	c.limiter.SetAliveList(newA)
-	// node no changed, check users
-	if len(newU) == 0 {
+	// node no changed, check users. newU == nil means 304 unchanged;
+	// an empty non-nil list means every user expired / ran out of
+	// traffic and all of them must be deleted below.
+	if newU == nil {
 		return nil
 	}
 	deleted, added := compareUserList(c.userList, newU)

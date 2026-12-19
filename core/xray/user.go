@@ -137,6 +137,7 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 // actually in the inbound, so failures leave no ghost mappings.
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	var users []*protocol.User
+	infos := p.Users
 	switch p.NodeInfo.Type {
 	case "vmess":
 		users = buildVmessUsers(p.Tag, p.Users)
@@ -145,7 +146,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	case "trojan":
 		users = buildTrojanUsers(p.Tag, p.Users)
 	case "shadowsocks":
-		users = buildSSUsers(p.Tag,
+		users, infos = buildSSUsers(p.Tag,
 			p.Users,
 			p.Shadowsocks.Cipher,
 			p.Shadowsocks.ServerKey)
@@ -164,7 +165,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 			// Already added by an earlier (partially failed) call.
 			// Refresh the uid mapping in case the same uuid now
 			// belongs to a different uid.
-			c.users.uidMap[u.Email] = p.Users[i].Id
+			c.users.uidMap[u.Email] = infos[i].Id
 			added++
 			continue
 		}
@@ -175,14 +176,14 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 		}
 		if err := man.AddUser(context.Background(), mUser); err != nil {
 			if isUserAlreadyExists(err) {
-				c.users.uidMap[u.Email] = p.Users[i].Id
+				c.users.uidMap[u.Email] = infos[i].Id
 				added++
 				continue
 			}
 			errs = append(errs, fmt.Errorf("add user %s: %w", u.Email, err))
 			continue
 		}
-		c.users.uidMap[u.Email] = p.Users[i].Id
+		c.users.uidMap[u.Email] = infos[i].Id
 		added++
 	}
 	return added, errors.Join(errs...)

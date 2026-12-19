@@ -1,5 +1,7 @@
 package conf
 
+import "strings"
+
 type CertConfig struct {
 	CertMode         string            `json:"CertMode"` // none, file, http, dns
 	RejectUnknownSni bool              `json:"RejectUnknownSni"`
@@ -15,4 +17,31 @@ func NewCertConfig() *CertConfig {
 	return &CertConfig{
 		CertMode: "none",
 	}
+}
+
+// ExpandPath expands the {domain} / {email} placeholders allowed in
+// CertFile/KeyFile. Every consumer (lego, self-signed generation and
+// the three cores' TLS config) must use the expanded path; previously
+// only lego's read/write expanded them, so a placeholder path made
+// the core look for a literal "{domain}" file and fail to start.
+func (c *CertConfig) ExpandPath(p string) string {
+	if c == nil {
+		return p
+	}
+	r := strings.NewReplacer("{domain}", c.CertDomain, "{email}", c.Email)
+	return r.Replace(p)
+}
+
+func (c *CertConfig) ExpandedCertFile() string {
+	if c == nil {
+		return ""
+	}
+	return c.ExpandPath(c.CertFile)
+}
+
+func (c *CertConfig) ExpandedKeyFile() string {
+	if c == nil {
+		return ""
+	}
+	return c.ExpandPath(c.KeyFile)
 }

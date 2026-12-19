@@ -2,6 +2,7 @@ package conf
 
 import (
 	"encoding/json"
+	"strings"
 )
 
 type CoreConfig struct {
@@ -19,6 +20,10 @@ func (c *CoreConfig) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
+	// Normalize case: "Sing"/"Xray" previously left the per-core
+	// config nil (selector lowercases for lookup) and panicked in
+	// the core constructor.
+	c.Type = strings.ToLower(strings.TrimSpace(c.Type))
 	switch c.Type {
 	case "xray":
 		c.XrayConfig = NewXrayConfig()

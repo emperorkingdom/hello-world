@@ -27,6 +27,9 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 	case "vmess", "vless":
 		err = buildV2ray(option, nodeInfo, in)
 		network = nodeInfo.VAllss.Network
+		if network == "" {
+			network = "tcp"
+		}
 	case "trojan":
 		err = buildTrojan(option, nodeInfo, in)
 		if nodeInfo.Trojan.Network != "" {
@@ -104,8 +107,8 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
-						CertFile:     option.CertConfig.CertFile,
-						KeyFile:      option.CertConfig.KeyFile,
+						CertFile:     option.CertConfig.ExpandedCertFile(),
+						KeyFile:      option.CertConfig.ExpandedKeyFile(),
 						OcspStapling: 3600,
 					},
 				},
@@ -209,16 +212,18 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 		}
 		inbound.Settings = (*json.RawMessage)(&s)
 	}
-	if len(v.NetworkSettings) == 0 {
-		return nil
-	}
-
 	network := v.Network
 	if network == "" {
 		network = "tcp"
 	}
 	t := coreConf.TransportProtocol(network)
+	// StreamSetting must exist even without network_settings: the
+	// caller dereferences it for proxy-protocol/TLS settings, and a
+	// panel sending network_settings=null panicked the process.
 	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
+	if len(v.NetworkSettings) == 0 {
+		return nil
+	}
 	switch network {
 	case "tcp":
 		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.TCPSettings)
@@ -316,8 +321,19 @@ func buildShadowsocks(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *c
 	randomPasswd := hex.EncodeToString(p)
 	cipher := s.Cipher
 	if s.ServerKey != "" {
+		// Shadowsocks 2022: the default user's key must be the
+		// base64 of exactly keyLength random bytes (16 for
+		// aes-128, 32 otherwise), matching buildSSUser. The old
+		// code base64-encoded the 64-char hex string, producing
+		// a 64-byte key; xray rejected the inbound with
+		// "proxy/shadowsocks_2022: bad key" and the whole
+		// process exited, taking every co-hosted node down.
+		keyLength := 32
+		if s.Cipher == "2022-blake3-aes-128-gcm" {
+			keyLength = 16
+		}
 		settings.Password = s.ServerKey
-		randomPasswd = base64.StdEncoding.EncodeToString([]byte(randomPasswd))
+		randomPasswd = base64.StdEncoding.EncodeToString(p[:keyLength])
 		cipher = ""
 	}
 	defaultSSuser := &coreConf.ShadowsocksUserConfig{

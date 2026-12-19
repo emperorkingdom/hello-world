@@ -12,18 +12,31 @@ import (
 	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
 )
 
-func buildSSUsers(tag string, userInfo []panel.UserInfo, cypher string, serverKey string) (users []*protocol.User) {
+// buildSSUsers returns the built users together with the panel
+// records they came from. Skipped users (short uuid, unknown cipher)
+// must not shift the pairing: AddUsers indexes the two slices in
+// parallel to write uidMap, and a shift misattributes traffic to the
+// wrong uid.
+func buildSSUsers(tag string, userInfo []panel.UserInfo, cypher string, serverKey string) (users []*protocol.User, infos []panel.UserInfo) {
 	users = make([]*protocol.User, 0, len(userInfo))
+	infos = make([]panel.UserInfo, 0, len(userInfo))
 	for i := range userInfo {
 		if u := buildSSUser(tag, &userInfo[i], cypher, serverKey); u != nil {
 			users = append(users, u)
+			infos = append(infos, userInfo[i])
 		}
 	}
-	return users
+	return users, infos
 }
 
 func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey string) (user *protocol.User) {
 	if serverKey == "" {
+		if getCipherFromString(cypher) == shadowsocks.CipherType_UNKNOWN &&
+			!strings.EqualFold(cypher, "none") && !strings.EqualFold(cypher, "plain") {
+			// Unknown cipher (typo / unsupported): skip instead of
+			// silently downgrading the user to no encryption.
+			return nil
+		}
 		ssAccount := &shadowsocks.Account{
 			Password:   userInfo.Uuid,
 			CipherType: getCipherFromString(cypher),

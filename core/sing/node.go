@@ -92,14 +92,17 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			break // disable
 		default:
 			tls.Enabled = true
-			tls.CertificatePath = c.CertConfig.CertFile
-			tls.KeyPath = c.CertConfig.KeyFile
+			tls.CertificatePath = c.CertConfig.ExpandedCertFile()
+			tls.KeyPath = c.CertConfig.ExpandedKeyFile()
 		}
 	case panel.Reality:
 		tls.Enabled = true
 		v := info.VAllss
 		tls.ServerName = v.TlsSettings.ServerName
 		port, _ := strconv.Atoi(v.TlsSettings.ServerPort)
+		if port < 1 || port > 65535 {
+			port = 443
+		}
 		var dest string
 		if v.TlsSettings.Dest != "" {
 			dest = v.TlsSettings.Dest
@@ -149,7 +152,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 							return option.Inbound{}, fmt.Errorf("decode HttpRequest error: %s", err)
 						}
 						t.HTTPOptions.Host = request.Headers.Host
-						t.HTTPOptions.Path = request.Path[0]
+						if len(request.Path) > 0 {
+							t.HTTPOptions.Path = request.Path[0]
+						}
 						t.HTTPOptions.Method = request.Method
 					}
 				} else {
@@ -177,6 +182,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				}
 				path = u.Path
 				ed, _ = strconv.Atoi(u.Query().Get("ed"))
+				if ed < 0 {
+					ed = 0
+				}
 				headers = make(map[string]badoption.Listable[string], len(network.Headers))
 				for k, v := range network.Headers {
 					headers[k] = badoption.Listable[string]{
@@ -292,6 +300,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				}
 				path = u.Path
 				ed, _ = strconv.Atoi(u.Query().Get("ed"))
+				if ed < 0 {
+					ed = 0
+				}
 				headers = make(map[string]badoption.Listable[string], len(network.Headers))
 				for k, v := range network.Headers {
 					headers[k] = badoption.Listable[string]{
@@ -332,7 +343,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			// fallback handling
 			fallback := c.SingOptions.FallBackConfigs.FallBack
 			fallbackPort, err := strconv.Atoi(fallback.ServerPort)
-			if err == nil {
+			if err == nil && fallbackPort >= 1 && fallbackPort <= 65535 {
 				trojanoption.Fallback = &option.ServerOptions{
 					Server:     fallback.Server,
 					ServerPort: uint16(fallbackPort),

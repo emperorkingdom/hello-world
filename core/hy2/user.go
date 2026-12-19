@@ -50,7 +50,8 @@ func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 func (h *Hysteria2) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
 	n, ok := h.getNode(tag)
 	if !ok {
-		return errors.New("the node is not have")
+		// Node already gone: its users are gone with it.
+		return nil
 	}
 	// Remove from the authenticator first: new connections fail
 	// auth, and LogTraffic starts returning false for existing

@@ -41,6 +41,9 @@ func NewSelector(c []conf.CoreConfig) (Core, error) {
 		if name == "" {
 			name = t.Type
 		}
+		if _, dup := cs[name]; dup {
+			return nil, errors.New("duplicate core name: " + name)
+		}
 		cs[name] = core1
 		order = append(order, coreEntry{name: name, core: core1})
 	}
@@ -81,16 +84,20 @@ func isSupported(protocol string, protocols []string) bool {
 // defaultCorePriority lists, per protocol, the core types to prefer
 // when the node config specifies neither Core nor CoreName. It keeps
 // the historical single-core behavior: hysteria2 nodes run on the
-// dedicated hysteria2 core, and vmess/vless/trojan/shadowsocks nodes
+// dedicated hysteria2 core, and vless/trojan/shadowsocks nodes
 // run on xray (the original core for them) even if a sing core is
-// also configured. sing is the fallback and the only core for
-// tuic/anytls/hysteria. Set Core/CoreName in the node config to
+// also configured. vmess is the exception since v0.2.3-wei: new xray
+// rejects VMess security=auto, so vmess defaults to sing (which
+// handles it); xray remains the fallback. sing is also the only core
+// for tuic/anytls/hysteria. Set Core/CoreName in the node config to
 // override.
 func defaultCorePriority(protocol string) []string {
 	switch protocol {
 	case "hysteria2":
 		return []string{"hysteria2", "sing"}
-	case "vmess", "vless", "trojan", "shadowsocks":
+	case "vmess":
+		return []string{"sing", "xray"}
+	case "vless", "trojan", "shadowsocks":
 		return []string{"xray", "sing"}
 	default:
 		return []string{"sing", "xray", "hysteria2"}
@@ -98,6 +105,11 @@ func defaultCorePriority(protocol string) []string {
 }
 
 func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Options) error {
+	if _, exists := s.nodes.Load(tag); exists {
+		// A second controller with the same tag would silently
+		// merge its users into the first node's inbound.
+		return errors.New("duplicate node tag: " + tag)
+	}
 	var core Core
 	if len(option.CoreName) > 0 {
 		// use name to select core
@@ -142,12 +154,16 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 		return errors.New("the node type is not support")
 	}
 	if len(option.Core) == 0 {
-		option.Core = core.Type()
-		err := option.UnmarshalJSON(option.RawOptions)
-		if err != nil {
-			return fmt.Errorf("unmarshal option error: %s", err)
+		// Parse the flat per-core options for the chosen core.
+		// Keep RawOptions: clearing it made every later AddNode
+		// (node reload) fail to unmarshal, and UnmarshalJSON may
+		// reset Core to "" from the raw JSON, so restore it after.
+		if len(option.RawOptions) > 0 {
+			if err := option.UnmarshalJSON(option.RawOptions); err != nil {
+				return fmt.Errorf("unmarshal option error: %s", err)
+			}
 		}
-		option.RawOptions = nil
+		option.Core = core.Type()
 	}
 	err := core.AddNode(tag, info, option)
 	if err != nil {
@@ -157,16 +173,16 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 	return nil
 }
 
+// DelNode is idempotent: deleting an absent node is success, so a
+// node-change retry after a partially completed reload (node already
+// deleted, later step failed) cannot get stuck forever.
 func (s *Selector) DelNode(tag string) error {
 	if t, e := s.nodes.Load(tag); e {
 		err := t.(Core).DelNode(tag)
-		if err != nil {
-			return err
-		}
 		s.nodes.Delete(tag)
-		return nil
+		return err
 	}
-	return errors.New("the node is not have")
+	return nil
 }
 
 func (s *Selector) AddUsers(p *AddUsersParams) (added int, err error) {
@@ -188,7 +204,8 @@ func (s *Selector) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraf
 func (s *Selector) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {
 	t, e := s.nodes.Load(tag)
 	if !e {
-		return errors.New("the node is not have")
+		// Node already gone: its users are gone with it.
+		return nil
 	}
 	return t.(Core).DelUsers(users, tag, info)
 }

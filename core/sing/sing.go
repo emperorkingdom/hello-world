@@ -44,6 +44,9 @@ func init() {
 }
 
 func New(c *conf.CoreConfig) (vCore.Core, error) {
+	if c.SingConfig == nil {
+		c.SingConfig = conf.NewSingConfig()
+	}
 	ctx := context.Background()
 	ctx = box.Context(ctx, include.InboundRegistry(), include.OutboundRegistry(), include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 	options := option.Options{}
@@ -71,7 +74,8 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 			ServerPort: c.SingConfig.NtpConfig.ServerPort,
 		},
 	}
-	os.Setenv("SING_DNS_PATH", "")
+	// Do not clobber SING_DNS_PATH: cmd/server reads it after the
+	// cores start to watch the DNS file for changes.
 	b, err := box.New(box.Options{
 		Context: ctx,
 		Options: options,
