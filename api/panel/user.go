@@ -8,6 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -200,11 +202,30 @@ func sanitizeUsers(users []UserInfo) []UserInfo {
 		}
 		out = append(out, u)
 	}
-	if dropped > 0 {
+	if dropped > 0 && sanitizeWarnThrottle.allow() {
+		// Throttled: a panel without etag support re-sends the same
+		// bad rows every pull cycle, and this warning otherwise
+		// repeats at pull frequency forever.
 		log.Warnf("panel user list: dropped %d rows with invalid/duplicate id or uuid", dropped)
 	}
 	return out
 }
+
+// warnThrottle allows one log line per interval, process-wide.
+type warnThrottle struct {
+	last atomic.Int64 // unix nano
+}
+
+func (t *warnThrottle) allow() bool {
+	now := time.Now().UnixNano()
+	last := t.last.Load()
+	if now-last < int64(time.Minute) {
+		return false
+	}
+	return t.last.CompareAndSwap(last, now)
+}
+
+var sanitizeWarnThrottle warnThrottle
 
 // decodeUsersMsgpack decodes the msgpack user list manually instead
 // of decoder.Decode(&UserListBody): the vmihailenco/msgpack slice

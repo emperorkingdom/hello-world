@@ -88,17 +88,54 @@ func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, e
 // in, new cert not yet) or if a renewal writes a corrupt pair, a
 // handshake must keep serving the old certificate instead of
 // failing until the files happen to match again.
+//
+// The pair is cached by file stamp (mtime+size of both files):
+// parsing an X509 pair on every handshake let a handshake flood
+// burn CPU/disk IO at attacker-controlled rate. A stamp change
+// (renewal swap) triggers one re-parse; a failed parse is also
+// stamp-cached so corrupt files do not reintroduce the flood.
 type certReloader struct {
 	certFile string
 	keyFile  string
 	mu       sync.Mutex
 	lastGood *tls.Certificate
+	stamp    certStamp
+	stamped  bool
+}
+
+type certStamp struct {
+	certMod  time.Time
+	certSize int64
+	keyMod   time.Time
+	keySize  int64
+}
+
+func (r *certReloader) fileStamp() (certStamp, bool) {
+	ci, err := os.Stat(r.certFile)
+	if err != nil {
+		return certStamp{}, false
+	}
+	ki, err := os.Stat(r.keyFile)
+	if err != nil {
+		return certStamp{}, false
+	}
+	return certStamp{ci.ModTime(), ci.Size(), ki.ModTime(), ki.Size()}, true
 }
 
 func (r *certReloader) load() *tls.Certificate {
-	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	stamp, ok := r.fileStamp()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if ok && r.stamped && stamp == r.stamp && r.lastGood != nil {
+		return r.lastGood
+	}
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if ok {
+		// Cache the stamp even on failure: retry only when the
+		// files change again.
+		r.stamp = stamp
+		r.stamped = true
+	}
 	if err != nil {
 		return r.lastGood
 	}
@@ -472,17 +509,29 @@ func (n *Hysteria2node) startMasqTCPServers(tlsconfig *server.TLSConfig, conn ne
 			tcpHandler.ServeHTTP(newAltSvcHijackResponseWriter(w, quicPort), r)
 		})
 		n.Logger.Info("masquerade HTTP server up and running", zap.String("listen", c.Masquerade.ListenHTTP))
-		serve(c.Masquerade.ListenHTTP, &http.Server{Handler: httpHandler}, nil)
+		serve(c.Masquerade.ListenHTTP, masqHTTPServer(httpHandler), nil)
 	}
 	if c.Masquerade.ListenHTTPS != "" {
 		httpsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tcpHandler.ServeHTTP(newAltSvcHijackResponseWriter(w, quicPort), r)
 		})
 		n.Logger.Info("masquerade HTTPS server up and running", zap.String("listen", c.Masquerade.ListenHTTPS))
-		serve(c.Masquerade.ListenHTTPS, &http.Server{Handler: httpsHandler}, &tls.Config{
+		serve(c.Masquerade.ListenHTTPS, masqHTTPServer(httpsHandler), &tls.Config{
 			Certificates:   tlsconfig.Certificates,
 			GetCertificate: tlsconfig.GetCertificate,
 		})
+	}
+}
+
+// masqHTTPServer builds a masquerade TCP server with timeouts:
+// the masquerade ports are public, and a bare http.Server lets
+// slow-loris clients hold connections/goroutines/fds forever.
+func masqHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 }
 

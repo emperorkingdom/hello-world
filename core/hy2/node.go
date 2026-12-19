@@ -97,11 +97,15 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 	}
 	n.Hy2server = s
 	h.mu.Lock()
-	if old, ok := h.Hy2nodes[tag]; ok {
-		_ = old.close()
-	}
+	old := h.Hy2nodes[tag]
 	h.Hy2nodes[tag] = n
 	h.mu.Unlock()
+	if old != nil {
+		// Close outside h.mu: masquerade shutdown can take
+		// seconds, and holding the lock blocked getNode for
+		// AddUsers/traffic of every hy2 node meanwhile.
+		_ = old.close()
+	}
 	go func() {
 		if err := s.Serve(); err != nil {
 			if !strings.Contains(err.Error(), "quic: server closed") {

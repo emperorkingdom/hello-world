@@ -108,6 +108,49 @@ type DefaultDispatcher struct {
 	fdns         dns.FakeDNSEngine
 	Counter      sync.Map
 	LinkManagers sync.Map // map[string]*LinkManager
+	// logMu/logState throttle per-connection rejection logs: a
+	// limited user or scanner retrying in a loop otherwise writes
+	// a log line per attempt (the sing hook already throttles;
+	// xray did not).
+	logMu    sync.Mutex
+	logState map[string]*rejectLogState
+}
+
+type rejectLogState struct {
+	last       time.Time
+	suppressed int
+}
+
+const rejectLogWindow = time.Minute
+
+// logRejectThrottled emits msg via emit at most once per window
+// per tag+kind, appending the suppressed repeat count.
+func (d *DefaultDispatcher) logRejectThrottled(tag, kind, msg string, emit func(string)) {
+	key := tag + "|" + kind
+	now := time.Now()
+	d.logMu.Lock()
+	if d.logState == nil {
+		d.logState = make(map[string]*rejectLogState)
+	}
+	st, ok := d.logState[key]
+	if ok && now.Sub(st.last) < rejectLogWindow {
+		st.suppressed++
+		d.logMu.Unlock()
+		return
+	}
+	suppressed := 0
+	if ok {
+		suppressed = st.suppressed
+		st.last = now
+		st.suppressed = 0
+	} else {
+		d.logState[key] = &rejectLogState{last: now}
+	}
+	d.logMu.Unlock()
+	if suppressed > 0 {
+		msg = fmt.Sprintf("%s (suppressed %d repeats in last minute)", msg, suppressed)
+	}
+	emit(msg)
 }
 
 func init() {
@@ -167,6 +210,28 @@ func (d *DefaultDispatcher) linkManagerFor(email string) *LinkManager {
 	return actual.(*LinkManager)
 }
 
+// ResetLinkManager replaces a closed (tombstone) link manager with
+// a fresh one when a user is re-added after deletion. A live
+// manager is left alone. The CAS ensures an in-flight connection
+// holding the tombstone still gets rejected by AddLink instead of
+// silently joining the new manager.
+func (d *DefaultDispatcher) ResetLinkManager(email string) {
+	for {
+		v, ok := d.LinkManagers.Load(email)
+		if !ok {
+			return
+		}
+		lm := v.(*LinkManager)
+		if !lm.Closed() {
+			return
+		}
+		fresh := &LinkManager{links: make(map[*ManagedWriter]buf.Reader)}
+		if d.LinkManagers.CompareAndSwap(email, v, fresh) {
+			return
+		}
+	}
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -193,7 +258,9 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 	if user != nil && len(user.Email) > 0 {
 		limit, err = limiter.GetLimiter(sessionInbound.Tag)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			d.logRejectThrottled(sessionInbound.Tag, "no-limiter",
+				fmt.Sprintf("get limiter %s error: %s", sessionInbound.Tag, err),
+				func(msg string) { errors.LogInfo(ctx, msg) })
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
@@ -206,7 +273,9 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			network == net.Network_TCP,
 			true /* count UDP-source sessions for device limit/online */)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			d.logRejectThrottled(sessionInbound.Tag, "limited",
+				fmt.Sprintf("Limited %s by conn or ip", user.Email),
+				func(msg string) { errors.LogInfo(ctx, msg) })
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
@@ -218,7 +287,15 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			writer:  uplinkWriter,
 			manager: lm,
 		}
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		if !lm.AddLink(managedWriter, outboundLink.Reader) {
+			// User/node deleted between the limiter check and
+			// here: reject instead of surviving deletion.
+			common.Close(outboundLink.Writer)
+			common.Close(inboundLink.Writer)
+			common.Interrupt(outboundLink.Reader)
+			common.Interrupt(inboundLink.Reader)
+			return nil, nil, nil, errors.New("user ", user.Email, " deleted")
+		}
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
@@ -368,7 +445,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if user != nil && len(user.Email) > 0 {
 		limit, err = limiter.GetLimiter(sessionInbound.Tag)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			d.logRejectThrottled(sessionInbound.Tag, "no-limiter",
+				fmt.Sprintf("get limiter %s error: %s", sessionInbound.Tag, err),
+				func(msg string) { errors.LogInfo(ctx, msg) })
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
@@ -379,7 +458,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			destination.Network == net.Network_TCP,
 			true /* count UDP-source sessions for device limit/online */)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			d.logRejectThrottled(sessionInbound.Tag, "limited",
+				fmt.Sprintf("Limited %s by conn or ip", user.Email),
+				func(msg string) { errors.LogInfo(ctx, msg) })
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
@@ -409,7 +490,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
 			Counter: &ts.UpCounter,
 		}
-		lm.AddLink(managedWriter, outbound.Reader)
+		if !lm.AddLink(managedWriter, outbound.Reader) {
+			common.Close(managedWriter)
+			common.Interrupt(outbound.Reader)
+			return errors.New("user ", user.Email, " deleted")
+		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outbound.Writer,
@@ -535,20 +620,20 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				destStr = destination.Address.IP().String()
 			}
 			if l.CheckDomainRule(destStr) {
-				errors.LogError(ctx, fmt.Sprintf(
-					"User %s access domain %s reject by rule",
-					sessionInbound.User.Email,
-					destStr))
+				d.logRejectThrottled(sessionInbound.Tag, "domain-rule",
+					fmt.Sprintf("User %s access domain %s reject by rule",
+						sessionInbound.User.Email, destStr),
+					func(msg string) { errors.LogError(ctx, msg) })
 				common.Close(link.Writer)
 				common.Interrupt(link.Reader)
 				return
 			}
 			if len(protocol) != 0 {
 				if l.CheckProtocolRule(protocol) {
-					errors.LogError(ctx, fmt.Sprintf(
-						"User %s access protocol %s reject by rule",
-						sessionInbound.User.Email,
-						protocol))
+					d.logRejectThrottled(sessionInbound.Tag, "protocol-rule",
+						fmt.Sprintf("User %s access protocol %s reject by rule",
+							sessionInbound.User.Email, protocol),
+						func(msg string) { errors.LogError(ctx, msg) })
 					common.Close(link.Writer)
 					common.Interrupt(link.Reader)
 					return

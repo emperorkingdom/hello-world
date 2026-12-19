@@ -37,6 +37,14 @@ type Controller struct {
 	// execution may still be in its (lock-free) network phase, and
 	// two overlapping reports would drain/report concurrently.
 	reportMu sync.Mutex
+	// monitorMu is the single-flight lock for nodeInfoMonitor.
+	// The task normally cannot overlap itself, but an interval
+	// change restarts it while a previous execution may still be
+	// in its (lock-free) panel-fetch phase; two overlapping
+	// monitors could then apply stale node/user data out of order
+	// and consume each other's etags. A second execution skips;
+	// the next cycle is the natural retry.
+	monitorMu sync.Mutex
 	// renewMu is the single-flight lock for renewCertTask: an ACME
 	// operation can take minutes, and overlapping executions (task
 	// restart, interval change) would race the cert files and the

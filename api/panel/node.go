@@ -162,6 +162,12 @@ const (
 	maxDNSJsonBytes  = 1 << 20
 	maxPaddingScheme = 1024
 	maxNetworkSetLen = 1 << 20
+	// Total route entries: audit+DNS caps bound the useful ones,
+	// but an unbounded routes array (32MB body ≈ 1M minimal
+	// entries) still cost a full scan and, for unknown actions,
+	// one warning log line per entry on every node reload.
+	maxRoutes         = 20000
+	maxActionValueLen = 4096
 )
 
 // MaxMbps bounds panel bandwidth values: cores multiply Mbps by
@@ -304,6 +310,19 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	if cm == nil {
 		return nil, fmt.Errorf("decode node params error: empty response")
 	}
+	// Reject an unknown security mode: cores switch on
+	// None/Tls/Reality and treat anything else as plaintext, so a
+	// garbage tls value from the panel (e.g. 3) silently downgraded
+	// a TLS/Reality node to cleartext instead of failing the sync
+	// and keeping the old node running.
+	switch node.Security {
+	case None, Tls, Reality:
+	default:
+		return nil, fmt.Errorf("invalid tls/security value %d from panel", node.Security)
+	}
+	if len(cm.Routes) > maxRoutes {
+		return nil, fmt.Errorf("too many routes: %d (max %d)", len(cm.Routes), maxRoutes)
+	}
 	// Reject an out-of-range port here: cores cast ServerPort to
 	// uint16/uint32, so e.g. 70000 would silently listen on 4464
 	// and a negative value would wrap to a huge port.
@@ -331,7 +350,11 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	}
 	// parse rules and dns
 	dnsDomains := 0
+	unknownActions := map[string]int{}
 	for i := range cm.Routes {
+		if len(cm.Routes[i].ActionValue) > maxActionValueLen {
+			return nil, fmt.Errorf("route action_value too long: %d bytes", len(cm.Routes[i].ActionValue))
+		}
 		var matchs []string
 		switch m := cm.Routes[i].Match.(type) {
 		case string:
@@ -395,8 +418,14 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 				node.RawDNS.DNSJson = []byte(strings.Join(matchs[1:], ""))
 			}
 		default:
-			log.Warnf("panel route action %q not supported, ignored", cm.Routes[i].Action)
+			// Aggregate: one warning per distinct action, not one
+			// per route entry (a panel sending thousands of
+			// unsupported routes flooded the log on every reload).
+			unknownActions[cm.Routes[i].Action]++
 		}
+	}
+	for action, n := range unknownActions {
+		log.Warnf("panel route action %q not supported, ignored (%d routes)", action, n)
 	}
 
 	// set interval

@@ -251,3 +251,69 @@ func TestGetNodeInfoSlowPanelTimeout(t *testing.T) {
 		t.Fatalf("took %v, want ~1s timeout", elapsed)
 	}
 }
+
+// An unknown tls/security value must fail the sync instead of
+// silently serving plaintext (cores treat unknown as no TLS).
+func TestGetNodeInfoInvalidSecurity(t *testing.T) {
+	for _, tls := range []string{"3", "-1", "99"} {
+		body := `{"host":"example.com","server_port":443,"tls":` + tls + `,"network":"tcp"}`
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		})
+		if _, err := c.GetNodeInfo(); err == nil ||
+			!strings.Contains(err.Error(), "invalid tls/security") {
+			t.Fatalf("tls=%s: err=%v, want invalid security rejection", tls, err)
+		}
+	}
+	// Valid values still pass.
+	for _, tls := range []string{"0", "1", "2"} {
+		body := `{"host":"example.com","server_port":443,"tls":` + tls + `,"network":"tcp"}`
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		})
+		node, err := c.GetNodeInfo()
+		if err != nil || node == nil {
+			t.Fatalf("tls=%s: node=%v err=%v", tls, node, err)
+		}
+	}
+}
+
+// A routes array far beyond the audit/DNS caps must be rejected
+// whole (old node keeps running), not scanned/logged entry by entry.
+func TestGetNodeInfoTooManyRoutes(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{"host":"example.com","server_port":443,"tls":0,"network":"tcp","routes":[`)
+	for i := 0; i < maxRoutes+1; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`{"match":"x.com","action":"bogus","action_value":""}`)
+	}
+	sb.WriteString(`]}`)
+	body := sb.String()
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	if _, err := c.GetNodeInfo(); err == nil ||
+		!strings.Contains(err.Error(), "too many routes") {
+		t.Fatalf("err=%v, want too many routes", err)
+	}
+}
+
+// An absurd action_value (DNS address field) is rejected.
+func TestGetNodeInfoActionValueTooLong(t *testing.T) {
+	body := `{"host":"example.com","server_port":443,"tls":0,"network":"tcp","routes":[` +
+		`{"match":"x.com","action":"dns","action_value":"` +
+		strings.Repeat("a", maxActionValueLen+1) + `"}]}`
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	if _, err := c.GetNodeInfo(); err == nil ||
+		!strings.Contains(err.Error(), "action_value too long") {
+		t.Fatalf("err=%v, want action_value rejection", err)
+	}
+}

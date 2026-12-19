@@ -3,6 +3,7 @@ package limiter
 import (
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/conf"
 	"github.com/juju/ratelimit"
+	log "github.com/sirupsen/logrus"
 )
 
 var limitLock sync.RWMutex
@@ -24,8 +26,15 @@ type Limiter struct {
 	DomainRules   []*regexp.Regexp
 	ProtocolRules []string
 	SpeedLimit    int
+	// DeviceLimit is the node-level device cap from
+	// LimitConfig.DeviceLimit (IPLimit). It was parsed and clamped
+	// but never enforced, so an operator setting it believed a cap
+	// existed while every user was unlimited unless the panel set
+	// a per-user limit. Effective limit is the smaller non-zero of
+	// node and per-user, mirroring SpeedLimit.
+	DeviceLimit   int
 	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: Ip, value: Uid
+	OldUserOnline *sync.Map      // Key: Uid|Ip, value: Uid
 	UUIDtoUID     map[string]int // Key: UUID, value: Uid
 	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
 	SpeedLimiter  *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
@@ -34,6 +43,16 @@ type Limiter struct {
 	// monitor goroutine and connection goroutines concurrently).
 	mu     sync.RWMutex
 	ruleMu sync.RWMutex
+	// onlineMu serializes online-IP bookkeeping between CheckLimit
+	// (connection goroutines), GetOnlineDevice (report drain) and
+	// UpdateUser (user deletion). Without it a connection that
+	// loaded the per-user IP map just before a drain/delete added
+	// its IP to an orphaned map: the IP never reached online
+	// reporting and did not count toward the device limit.
+	// Lock order: mu -> onlineMu (UpdateUser); CheckLimit reads the
+	// alive count (mu) and releases it before taking onlineMu, and
+	// never takes mu while holding onlineMu.
+	onlineMu sync.Mutex
 }
 
 // SetAliveList replaces the alive map. A nil map (fetch failed) keeps
@@ -63,8 +82,19 @@ type UserLimitInfo struct {
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
+	if l == nil {
+		l = &conf.LimitConfig{}
+	}
+	if l.ConnLimit > 0 {
+		// ConnLimit has no enforcement path in any core (no
+		// per-user live-connection accounting); say so loudly
+		// instead of letting the operator believe a cap exists.
+		log.WithField("tag", tag).Warnf(
+			"LimitConfig.ConnLimit=%d is not supported and will be ignored", l.ConnLimit)
+	}
 	info := &Limiter{
 		SpeedLimit:    l.SpeedLimit,
+		DeviceLimit:   l.IPLimit,
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
@@ -86,6 +116,11 @@ func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveLi
 	}
 	info.UUIDtoUID = uuidmap
 	limitLock.Lock()
+	if limiter == nil {
+		// Init() is called at startup, but a nil map here would
+		// panic the whole process for a wiring mistake.
+		limiter = map[string]*Limiter{}
+	}
 	limiter[tag] = info
 	limitLock.Unlock()
 	return info
@@ -113,6 +148,9 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 	if l.UUIDtoUID == nil {
 		l.UUIDtoUID = make(map[string]int)
 	}
+	// onlineMu: a concurrent CheckLimit must not add an IP to the
+	// per-user map being deleted here (orphaned online entry).
+	l.onlineMu.Lock()
 	for i := range deleted {
 		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
@@ -120,6 +158,7 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		delete(l.UUIDtoUID, deleted[i].Uuid)
 		delete(l.AliveList, deleted[i].Id)
 	}
+	l.onlineMu.Unlock()
 	for i := range added {
 		userLimit := &UserLimitInfo{
 			UID: added[i].Id,
@@ -140,16 +179,49 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	if limit < 0 {
 		limit = 0
 	}
-	if v, ok := l.UserLimitInfo.Load(format.UserTag(tag, uuid)); ok {
+	taguuid := format.UserTag(tag, uuid)
+	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
 		info := v.(*UserLimitInfo)
 		info.mu.Lock()
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
 		info.mu.Unlock()
+		// Drop the cached bucket: the hy2 core re-reads the bucket
+		// map per traffic chunk, so deleting it makes a long-lived
+		// connection recreate it at the new rate on its next chunk
+		// instead of running at the old (or no) rate until a new
+		// request event happens to call CheckLimit. sing/xray
+		// connections keep their existing bucket object until they
+		// reconnect, as before.
+		l.SpeedLimiter.Delete(taguuid)
 	} else {
 		return errors.New("not found")
 	}
 	return nil
+}
+
+// SpeedLimitApplies reports whether any speed limit (node, static
+// per-user, or an unexpired dynamic limit) applies to the user.
+// The hy2 traffic hook uses it to decide whether a missing bucket
+// must be recreated; it previously checked only node/static limits,
+// so a dynamic-only limit never took effect on a long-lived hy2
+// connection whose bucket had been deleted.
+func (l *Limiter) SpeedLimitApplies(taguuid string) bool {
+	if l.SpeedLimit > 0 {
+		return true
+	}
+	v, ok := l.UserLimitInfo.Load(taguuid)
+	if !ok {
+		return false
+	}
+	u := v.(*UserLimitInfo)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.SpeedLimit > 0 {
+		return true
+	}
+	return u.DynamicSpeedLimit > 0 &&
+		(u.ExpireTime == 0 || u.ExpireTime >= time.Now().Unix())
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline bool) (Bucket *ratelimit.Bucket, Reject bool) {
@@ -183,60 +255,16 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 	} else {
 		return nil, true
 	}
+	// Node-level device cap (LimitConfig.DeviceLimit) applies like
+	// the node speed limit: smaller non-zero of node and per-user.
+	deviceLimit = determineSpeedLimit(l.DeviceLimit, deviceLimit)
 	if countOnline && ip != "" {
+		// Read the alive count before onlineMu: UpdateUser takes
+		// mu -> onlineMu, so taking mu under onlineMu could
+		// deadlock against it.
 		aliveIp := l.aliveCount(uid)
-		// checkNewIP applies the device limit for an IP that was
-		// just added to ipMap; on reject it removes the IP again.
-		checkNewIP := func(ipMap *sync.Map) (reject bool) {
-			if v, loaded := l.OldUserOnline.Load(ip); loaded {
-				if v.(int) == uid {
-					l.OldUserOnline.Delete(ip)
-				}
-				return false
-			}
-			if deviceLimit > 0 {
-				// Count this node's current IPs too: the panel
-				// alive count lags, so concurrent new IPs would
-				// otherwise all pass the device limit.
-				local := 0
-				ipMap.Range(func(_, _ interface{}) bool { local++; return true })
-				if deviceLimit <= aliveIp || local > deviceLimit {
-					ipMap.Delete(ip)
-					return true
-				}
-			}
-			return false
-		}
-		if v, ok := l.UserOnlineIP.Load(taguuid); ok {
-			// User already online on this node. The common case
-			// (same IP reconnecting) is one LoadOrStore hit with
-			// no allocation; previously a throwaway sync.Map was
-			// built for LoadOrStore on every connection.
-			ipMap := v.(*sync.Map)
-			if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
-				if checkNewIP(ipMap) {
-					return nil, true
-				}
-			}
-		} else {
-			newipMap := new(sync.Map)
-			newipMap.Store(ip, uid)
-			if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
-				// Raced with another first connection.
-				ipMap := v.(*sync.Map)
-				if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
-					if checkNewIP(ipMap) {
-						return nil, true
-					}
-				}
-			} else if v, ok := l.OldUserOnline.Load(ip); ok {
-				if v.(int) == uid {
-					l.OldUserOnline.Delete(ip)
-				}
-			} else if deviceLimit > 0 && deviceLimit <= aliveIp {
-				l.UserOnlineIP.CompareAndDelete(taguuid, newipMap)
-				return nil, true
-			}
+		if l.checkOnline(taguuid, ip, uid, deviceLimit, aliveIp) {
+			return nil, true
 		}
 	}
 
@@ -244,26 +272,116 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 	// config/panel value overflowed int64 into a negative rate,
 	// which the limit>0 check below treated as "unlimited".
 	limit := int64(panel.ClampMbps(determineSpeedLimit(nodeLimit, userLimit))) * 1000000 / 8 // Byte/s
-	if limit > 0 {
-		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
-			if b, ok := v.(*ratelimit.Bucket); ok && int64(b.Rate()) == limit {
-				return b, false
-			}
-			// Rate changed (dynamic limit applied/expired, node
-			// limit edited): replace the bucket, otherwise the old
-			// rate would apply forever. Live connections keep the
-			// old bucket until they reconnect.
-		}
-		Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
-		l.SpeedLimiter.Store(taguuid, Bucket)
-		return Bucket, false
-	} else {
+	if limit <= 0 {
 		return nil, false
 	}
+	// One bucket per user, shared by all their connections.
+	// Concurrent first connections previously each created and
+	// stored their own bucket and kept using it, multiplying the
+	// effective rate by the number of racing connections for
+	// their whole lifetime. LoadOrStore/CAS makes every racer
+	// converge on the same bucket; a rate change replaces it
+	// atomically (live connections keep the old bucket object
+	// until they reconnect, except hy2 which re-reads the map).
+	for {
+		v, ok := l.SpeedLimiter.Load(taguuid)
+		if ok {
+			if b, isBucket := v.(*ratelimit.Bucket); isBucket && int64(b.Rate()) == limit {
+				return b, false
+			}
+		}
+		bucket := ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
+		if !ok {
+			if actual, loaded := l.SpeedLimiter.LoadOrStore(taguuid, bucket); loaded {
+				if b, isBucket := actual.(*ratelimit.Bucket); isBucket && int64(b.Rate()) == limit {
+					return b, false
+				}
+				continue // raced bucket has a stale rate; CAS it below
+			}
+			return bucket, false
+		}
+		if l.SpeedLimiter.CompareAndSwap(taguuid, v, bucket) {
+			return bucket, false
+		}
+	}
+}
+
+// oldOnlineKey keys OldUserOnline by uid+IP. Keying by IP alone let
+// two users behind one NAT address overwrite each other's entry:
+// the loser then failed the device-limit re-check on reconnect
+// (its previous-cycle IP was no longer recognized), and a stale
+// entry for another uid short-circuited the device check entirely.
+func oldOnlineKey(uid int, ip string) string {
+	return strconv.Itoa(uid) + "|" + ip
+}
+
+// checkOnline records ip as online for the user and reports whether
+// the connection must be rejected by the device limit. It runs
+// under onlineMu so it cannot race the report drain
+// (GetOnlineDevice) or user deletion (UpdateUser) into adding the
+// IP to an orphaned per-user map.
+func (l *Limiter) checkOnline(taguuid, ip string, uid, deviceLimit, aliveIp int) (reject bool) {
+	l.onlineMu.Lock()
+	defer l.onlineMu.Unlock()
+	// checkNewIP applies the device limit for an IP that was just
+	// added to ipMap; on reject it removes the IP again.
+	checkNewIP := func(ipMap *sync.Map) (reject bool) {
+		if _, loaded := l.OldUserOnline.Load(oldOnlineKey(uid, ip)); loaded {
+			// This IP was already counted online last cycle; it
+			// is part of the panel alive count, not a new device.
+			l.OldUserOnline.Delete(oldOnlineKey(uid, ip))
+			return false
+		}
+		if deviceLimit > 0 {
+			// Count this node's current IPs too: the panel alive
+			// count lags, so concurrent new IPs would otherwise
+			// all pass the device limit.
+			local := 0
+			ipMap.Range(func(_, _ interface{}) bool { local++; return true })
+			if deviceLimit <= aliveIp || local > deviceLimit {
+				ipMap.Delete(ip)
+				return true
+			}
+		}
+		return false
+	}
+	if v, ok := l.UserOnlineIP.Load(taguuid); ok {
+		ipMap := v.(*sync.Map)
+		if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
+			return checkNewIP(ipMap)
+		}
+		return false
+	}
+	newipMap := new(sync.Map)
+	newipMap.Store(ip, uid)
+	if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
+		// Raced with another first connection (only possible via a
+		// caller not holding onlineMu, e.g. a test poking the map).
+		ipMap := v.(*sync.Map)
+		if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
+			return checkNewIP(ipMap)
+		}
+		return false
+	}
+	if _, ok := l.OldUserOnline.Load(oldOnlineKey(uid, ip)); ok {
+		l.OldUserOnline.Delete(oldOnlineKey(uid, ip))
+		return false
+	}
+	if deviceLimit > 0 && deviceLimit <= aliveIp {
+		l.UserOnlineIP.CompareAndDelete(taguuid, newipMap)
+		return true
+	}
+	return false
 }
 
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	var onlineUser []panel.OnlineUser
+	// onlineMu: a concurrent CheckLimit must not add an IP to a
+	// per-user map this drain is about to delete (the IP would be
+	// lost from online reporting and device accounting), nor have
+	// its OldUserOnline entry cleared/repopulated mid-check.
+	l.onlineMu.Lock()
+	defer l.onlineMu.Unlock()
 	// Clear in place instead of swapping the pointer, which raced
 	// with CheckLimit reading l.OldUserOnline.
 	l.OldUserOnline.Range(func(key, _ interface{}) bool {
@@ -276,7 +394,7 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
+			l.OldUserOnline.Store(oldOnlineKey(uid, ip), uid)
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})

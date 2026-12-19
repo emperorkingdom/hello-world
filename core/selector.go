@@ -18,6 +18,12 @@ type Selector struct {
 	// config did not specify Core/CoreName.
 	order []coreEntry
 	nodes sync.Map
+	// adding reserves tags with an AddNode in flight. The nodes
+	// map alone left a check-then-act race: two concurrent
+	// AddNode calls for the same tag both passed the duplicate
+	// check and both registered in the core, the second Store
+	// silently overwriting the first.
+	adding sync.Map
 }
 
 type coreEntry struct {
@@ -125,6 +131,16 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 	if _, exists := s.nodes.Load(tag); exists {
 		// A second controller with the same tag would silently
 		// merge its users into the first node's inbound.
+		return errors.New("duplicate node tag: " + tag)
+	}
+	if _, inFlight := s.adding.LoadOrStore(tag, struct{}{}); inFlight {
+		return errors.New("duplicate node tag (add in progress): " + tag)
+	}
+	defer s.adding.Delete(tag)
+	// Re-check after reserving: a racer may have stored the node
+	// and released its reservation between our first check and
+	// acquiring ours.
+	if _, exists := s.nodes.Load(tag); exists {
 		return errors.New("duplicate node tag: " + tag)
 	}
 	var core Core

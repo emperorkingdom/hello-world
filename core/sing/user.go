@@ -20,9 +20,20 @@ import (
 )
 
 func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
+	if p == nil || p.NodeInfo == nil {
+		return 0, errors.New("add users: missing node info")
+	}
 	in, found := b.box.Inbound().Get(p.Tag)
 	if !found {
 		return 0, errors.New("the inbound not found")
+	}
+	// The type assertions below panic if the existing inbound is a
+	// different protocol than NodeInfo claims (stale inbound from
+	// a previous node incarnation, static OriginalPath inbound
+	// with the same tag). Fail the sync instead of crashing.
+	if in.Type() != p.NodeInfo.Type {
+		return 0, errors.New("inbound type mismatch for tag " + p.Tag +
+			": existing " + in.Type() + ", node " + p.NodeInfo.Type)
 	}
 	// Hold mapLock across the inbound update so Add/Del/traffic-slice
 	// stay serialized, but only write uidMap after the inbound has
@@ -199,8 +210,11 @@ type UserDeleter interface {
 // block every retry. Local state is dropped only after the inbound
 // delete succeeds, keeping traffic attribution intact on failure.
 func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {
+	if info == nil {
+		return errors.New("del users: missing node info")
+	}
 	var del UserDeleter
-	if i, found := b.box.Inbound().Get(tag); found {
+	if i, found := b.box.Inbound().Get(tag); found && i.Type() == info.Type {
 		switch info.Type {
 		case "vmess":
 			del = i.(*vmess.Inbound)

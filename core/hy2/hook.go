@@ -37,6 +37,7 @@ type HookServer struct {
 	// allocate a throwaway TrafficCounter for LoadOrStore on every
 	// chunk. The sync.Map stays for GetUserTrafficSlice/DelUsers.
 	trafficCounter atomic.Pointer[counter.TrafficCounter]
+	errLogThrottle logThrottle
 }
 
 func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamStats) {
@@ -104,7 +105,11 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 
 	limiterinfo, err := limiter.GetLimiter(h.Tag)
 	if err != nil {
-		h.logger.Error("Get limiter error", zap.String("tag", h.Tag), zap.Error(err))
+		// LogTraffic runs per chunk; a deleted node's surviving
+		// QUIC connection would otherwise log at chunk rate.
+		if h.errLogThrottle.allow() {
+			h.logger.Error("Get limiter error", zap.String("tag", h.Tag), zap.Error(err))
+		}
 		return false
 	}
 
@@ -126,12 +131,10 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 			// unlimited until the next request event. Recreate it
 			// here when a limit actually applies; CheckLimit with
 			// noSSUDP=false does not recount devices.
-			limited := limiterinfo.SpeedLimit > 0
-			if !limited {
-				if ul, ok := limiterinfo.UserLimitInfo.Load(taguuid); ok {
-					limited = ul.(*limiter.UserLimitInfo).SpeedLimit > 0
-				}
-			}
+			// Includes dynamic limits: a dynamic-only limit
+			// previously never recreated the bucket, so it did
+			// not apply to long-lived connections at all.
+			limited := limiterinfo.SpeedLimitApplies(taguuid)
 			if limited {
 				bucket, reject := limiterinfo.CheckLimit(taguuid, "", false, false)
 				if reject {

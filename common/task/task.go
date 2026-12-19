@@ -1,8 +1,12 @@
 package task
 
 import (
+	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 type Task struct {
@@ -55,7 +59,7 @@ func (t *Task) Start(first bool) error {
 		// (interval change), this goroutine must exit instead of
 		// following the new channel and duplicating the task.
 		if first {
-			if err := t.Execute(); err != nil {
+			if err := t.execute(); err != nil {
 				t.finish(stop)
 				return
 			}
@@ -67,13 +71,35 @@ func (t *Task) Start(first bool) error {
 			case <-stop:
 				return
 			}
-			if err := t.Execute(); err != nil {
+			if err := t.execute(); err != nil {
 				t.finish(stop)
 				return
 			}
 		}
 	}()
 	return nil
+}
+
+// execute runs Execute with panic recovery. These tasks drive node
+// sync, traffic reporting and cert renewal for every node in the
+// process: a panic from malformed panel data or a core bug in one
+// node's cycle must not crash the whole process and drop every
+// other node. The panic is logged (stack at debug level to avoid
+// flooding the log if it repeats every cycle) and treated as a
+// nil error so the task keeps its schedule and retries next cycle.
+func (t *Task) execute() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.WithField("panic", fmt.Sprint(r)).
+				Error("periodic task panicked, recovered; will retry next cycle")
+			log.Debugf("periodic task panic stack:\n%s", debug.Stack())
+			err = nil
+		}
+	}()
+	if t.Execute == nil {
+		return nil
+	}
+	return t.Execute()
 }
 
 // finish marks the task stopped after an Execute error, but only if this

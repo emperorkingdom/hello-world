@@ -52,9 +52,6 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	if config.XrayOptions == nil {
 		config.XrayOptions = conf.NewXrayOptions()
 	}
-	// Panel DNS failure must not fail the node; registerNodeDNS
-	// degrades to previous/default DNS with an error log.
-	registerNodeDNS(tag, info)
 	inboundConfig, err := buildInbound(config, info, tag)
 	if err != nil {
 		return fmt.Errorf("build inbound error: %s", err)
@@ -78,6 +75,13 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		}
 		return fmt.Errorf("add outbound error: %s", err)
 	}
+	// Register panel DNS only once the node actually exists: a
+	// failed AddNode previously left its DNS in the shared
+	// registry/file forever (DelNode via the selector is a no-op
+	// for a node that never registered). Panel DNS failure must
+	// not fail the node; registerNodeDNS degrades to
+	// previous/default DNS with an error log.
+	registerNodeDNS(tag, info)
 	c.users.mapLock.Lock()
 	c.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
 	c.users.mapLock.Unlock()
@@ -160,8 +164,11 @@ func (c *Xray) DelNode(tag string) error {
 		c.dispatcher.Counter.Delete(tag)
 		c.dispatcher.LinkManagers.Range(func(key, value interface{}) bool {
 			if strings.HasPrefix(key.(string), prefix) {
+				// Tombstone stays (see DelUsers): an in-flight
+				// connection must not recreate a live manager
+				// for a deleted node. AddUsers resets it if the
+				// node/user comes back.
 				value.(*dispatcher.LinkManager).CloseAll()
-				c.dispatcher.LinkManagers.Delete(key)
 			}
 			return true
 		})
@@ -170,10 +177,15 @@ func (c *Xray) DelNode(tag string) error {
 }
 
 func (c *Xray) removeInbound(tag string) error {
+	if c.ihm == nil {
+		return xcommon.ErrNoClue
+	}
 	return c.ihm.RemoveHandler(context.Background(), tag)
 }
 
 func (c *Xray) removeOutbound(tag string) error {
-	err := c.ohm.RemoveHandler(context.Background(), tag)
-	return err
+	if c.ohm == nil {
+		return xcommon.ErrNoClue
+	}
+	return c.ohm.RemoveHandler(context.Background(), tag)
 }

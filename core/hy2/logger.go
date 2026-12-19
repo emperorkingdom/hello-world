@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/limiter"
@@ -12,8 +14,23 @@ import (
 )
 
 type serverLogger struct {
-	Tag    string
-	logger *zap.Logger
+	Tag            string
+	logger         *zap.Logger
+	errLogThrottle logThrottle
+}
+
+// logThrottle allows one log line per minute per instance.
+type logThrottle struct {
+	last atomic.Int64 // unix nano
+}
+
+func (t *logThrottle) allow() bool {
+	now := time.Now().UnixNano()
+	last := t.last.Load()
+	if now-last < int64(time.Minute) {
+		return false
+	}
+	return t.last.CompareAndSwap(last, now)
 }
 
 var logLevelMap = map[string]zapcore.Level{
@@ -59,7 +76,9 @@ func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
 func (l *serverLogger) checkLimit(addr net.Addr, uuid string, reqAddr string) {
 	limiterinfo, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
-		l.logger.Error("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
+		if l.errLogThrottle.allow() {
+			l.logger.Error("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
+		}
 		return
 	}
 	taguuid := format.UserTag(l.Tag, uuid)

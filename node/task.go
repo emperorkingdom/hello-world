@@ -1,6 +1,7 @@
 package node
 
 import (
+	"sync"
 	"time"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
@@ -132,28 +133,86 @@ func (c *Controller) ensureRenewCertTask(node *panel.NodeInfo) {
 	_ = c.renewCertPeriodic.Start(true)
 }
 
+// pruneAliveMap drops alive entries for uids not in the user list
+// when the panel sent far more entries than there are users. The
+// alive map is retained in the limiter and consulted per
+// connection; a panel returning ~1M entries (the decoder cap) for
+// a node with a few thousand users is pure memory pressure, and
+// unknown-uid entries can never match a connection anyway.
+func pruneAliveMap(alive map[int]int, lists ...[]panel.UserInfo) map[int]int {
+	if alive == nil {
+		return nil
+	}
+	users := 0
+	for _, list := range lists {
+		if len(list) > users {
+			users = len(list)
+		}
+	}
+	if len(alive) <= 4*users+1024 {
+		return alive
+	}
+	known := make(map[int]struct{}, users)
+	for _, list := range lists {
+		for i := range list {
+			known[list[i].Id] = struct{}{}
+		}
+	}
+	for uid := range alive {
+		if _, ok := known[uid]; !ok {
+			delete(alive, uid)
+		}
+	}
+	return alive
+}
+
 func (c *Controller) nodeInfoMonitor() (err error) {
+	if !c.monitorMu.TryLock() {
+		return nil
+	}
+	defer c.monitorMu.Unlock()
 	// Fetch from the panel without holding mu so a slow panel does not
 	// block traffic reporting; only the state-mutation section below
 	// is serialized with reportUserTrafficTask/SpeedChecker/Close.
 	c.mu.Lock()
 	tag := c.tag
 	c.mu.Unlock()
-	// get node info
-	newN, err := c.apiClient.GetNodeInfo()
-	if err != nil {
+	// Fetch node config, user list and alive list concurrently:
+	// they are independent, and sequentially a slow panel (10s
+	// client timeout each) delayed user sync — expired/over-
+	// traffic users keeping access — by up to ~30s per cycle.
+	// The resty client is safe for concurrent requests; etag
+	// state is mutex-guarded in the panel client.
+	var newN *panel.NodeInfo
+	var newU []panel.UserInfo
+	var newA map[int]int
+	var nodeErr, userErr, aliveErr error
+	var fetchWG sync.WaitGroup
+	fetchWG.Add(3)
+	go func() {
+		defer fetchWG.Done()
+		newN, nodeErr = c.apiClient.GetNodeInfo()
+	}()
+	go func() {
+		defer fetchWG.Done()
+		newU, userErr = c.apiClient.GetUserList()
+	}()
+	go func() {
+		defer fetchWG.Done()
+		newA, aliveErr = c.apiClient.GetUserAlive()
+	}()
+	fetchWG.Wait()
+	if nodeErr != nil {
 		// Do not return: a failing config endpoint (intermittent
 		// panel 500) must not block user sync, or expired/over-
 		// traffic users keep access until the config endpoint
 		// recovers. The node change, if any, is retried next cycle
 		// (etag was not committed on error).
-		c.logPanelFailure("node-info", tag, err, "Get node info failed, still syncing users")
+		c.logPanelFailure("node-info", tag, nodeErr, "Get node info failed, still syncing users")
 		newN = nil
 	}
-	// get user info
-	newU, err := c.apiClient.GetUserList()
-	if err != nil {
-		c.logPanelFailure("user-list", tag, err, "Get user list failed")
+	if userErr != nil {
+		c.logPanelFailure("user-list", tag, userErr, "Get user list failed")
 		if newN != nil {
 			// Node config change was fetched (etag committed) but
 			// not applied; force re-fetch next cycle or the change
@@ -162,13 +221,13 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}
 		return nil
 	}
-	// get user alive; failure keeps previous alive data and must not
-	// block applying node/user changes fetched above.
-	newA, err := c.apiClient.GetUserAlive()
-	if err != nil {
-		c.logPanelFailure("alive-list", tag, err, "Get alive list failed, keeping previous")
+	// Alive failure keeps previous alive data and must not block
+	// applying node/user changes fetched above.
+	if aliveErr != nil {
+		c.logPanelFailure("alive-list", tag, aliveErr, "Get alive list failed, keeping previous")
 		newA = nil
 	}
+	newA = pruneAliveMap(newA, newU, c.userList)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -195,10 +254,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			// old node running and retry on the next pull. Note the
 			// panel etag was already committed, so force re-fetch by
 			// relying on user-list changes; log loudly.
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Delete node failed, will retry next pull")
+			c.logPanelFailure("apply-del-node", c.tag, err, "Delete node failed, will retry next pull")
 			c.apiClient.ResetNodeEtag()
 			return nil
 		}
@@ -213,10 +269,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// Update rule
 		err = c.limiter.UpdateRule(&newN.Rules)
 		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Update Rule failed")
+			c.logPanelFailure("apply-rule", c.tag, err, "Update Rule failed")
 			c.apiClient.ResetNodeEtag()
 			return nil
 		}
@@ -225,10 +278,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		if newN.Security == panel.Tls {
 			err = c.requestCert()
 			if err != nil {
-				log.WithFields(log.Fields{
-					"tag": c.tag,
-					"err": err,
-				}).Error("Request cert failed")
+				c.logPanelFailure("apply-cert", c.tag, err, "Request cert failed")
 				c.apiClient.ResetNodeEtag()
 				return nil
 			}
@@ -236,10 +286,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// add new node
 		err = c.server.AddNode(c.tag, newN, c.Options)
 		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Add node failed")
+			c.logPanelFailure("apply-add-node", c.tag, err, "Add node failed")
 			c.apiClient.ResetNodeEtag()
 			return nil
 		}
@@ -249,22 +296,19 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			NodeInfo: newN,
 		})
 		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Add users failed")
+			c.logPanelFailure("apply-add-users", c.tag, err, "Add users failed")
 			c.apiClient.ResetNodeEtag()
 			return nil
 		}
 		c.ensureRenewCertTask(newN)
 		// Check interval (normalized: a panel value of 0/1s must not
 		// turn into a tight poll/report loop)
-		if pull := panel.NormalizePanelInterval(newN.PullInterval); c.nodeInfoMonitorPeriodic.GetInterval() != pull {
+		if pull := panel.NormalizePanelInterval(newN.PullInterval); c.nodeInfoMonitorPeriodic != nil && c.nodeInfoMonitorPeriodic.GetInterval() != pull {
 			c.nodeInfoMonitorPeriodic.SetInterval(pull)
 			c.nodeInfoMonitorPeriodic.Close()
 			_ = c.nodeInfoMonitorPeriodic.Start(false)
 		}
-		if push := panel.NormalizePanelInterval(newN.PushInterval); c.userReportPeriodic.GetInterval() != push {
+		if push := panel.NormalizePanelInterval(newN.PushInterval); c.userReportPeriodic != nil && c.userReportPeriodic.GetInterval() != push {
 			c.userReportPeriodic.SetInterval(push)
 			c.userReportPeriodic.Close()
 			_ = c.userReportPeriodic.Start(false)
@@ -285,10 +329,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		c.drainTrafficToPending()
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Delete users failed")
+			c.logPanelFailure("apply-del-users", c.tag, err, "Delete users failed")
 			c.apiClient.ResetUserEtag()
 			return nil
 		}
@@ -301,10 +342,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			Users:    added,
 		})
 		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Add users failed")
+			c.logPanelFailure("apply-add-users", c.tag, err, "Add users failed")
 			c.apiClient.ResetUserEtag()
 			return nil
 		}

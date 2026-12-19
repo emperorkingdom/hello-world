@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
@@ -129,5 +130,48 @@ func TestNewCoreErrors(t *testing.T) {
 	_, err := NewCore([]conf.CoreConfig{{Type: "nope"}})
 	if err == nil || !strings.Contains(err.Error(), `"nope"`) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+// Concurrent AddNode for the same tag: exactly one wins. The
+// nodes-map check alone was check-then-act; both racers passed it
+// and registered in the core.
+func TestSelectorConcurrentAddNodeSameTag(t *testing.T) {
+	var made []*fakeCore
+	registerFake(t, "fakeconc", &made, []string{"vless"})
+	sel, err := NewSelector([]conf.CoreConfig{{Type: "fakeconc", Name: "c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &panel.NodeInfo{Type: "vless"}
+	const n = 32
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = sel.AddNode("dup", info, &conf.Options{CoreName: "c"})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	success := 0
+	for _, err := range errs {
+		if err == nil {
+			success++
+		}
+	}
+	if success != 1 {
+		t.Fatalf("successful AddNode=%d, want exactly 1", success)
+	}
+	// After DelNode the tag can be added again.
+	if err := sel.DelNode("dup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sel.AddNode("dup", info, &conf.Options{CoreName: "c"}); err != nil {
+		t.Fatalf("re-add after delete: %v", err)
 	}
 }

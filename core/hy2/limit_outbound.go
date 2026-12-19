@@ -23,13 +23,16 @@ type limitOutbound struct {
 var errLimited = errors.New("limited")
 
 func (o *limitOutbound) check(info *server.RequestInfo, reqAddr string, countOnline bool) error {
+	if info == nil {
+		return errLimited // fail closed on a malformed request
+	}
 	lim, err := limiter.GetLimiter(o.tag)
 	if err != nil {
 		return errLimited // fail closed, same as sing/xray hooks
 	}
 	if countOnline {
 		ip := ""
-		if info != nil && info.ClientAddr != nil {
+		if info.ClientAddr != nil {
 			ip = extractIPFromAddr(info.ClientAddr)
 		}
 		if _, reject := lim.CheckLimit(format.UserTag(o.tag, info.AuthID), ip, false, true); reject {

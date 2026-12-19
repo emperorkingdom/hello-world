@@ -49,9 +49,11 @@ func (t *logThrottle) shouldLog(key string) (bool, int) {
 	return true, suppressed
 }
 
-// logPanelFailure logs a panel fetch/report failure through the
-// controller's throttle (nil throttle, e.g. a directly constructed
-// Controller in tests, always logs).
+// logPanelFailure logs a panel fetch/report failure — or a local
+// apply failure that retries every pull cycle (bad audit rule,
+// bad cert, port conflict) — through the controller's throttle
+// (nil throttle, e.g. a directly constructed Controller in tests,
+// always logs).
 func (c *Controller) logPanelFailure(key, tag string, err error, msg string) {
 	c.logPanelFailureLevel(key, tag, err, msg, log.ErrorLevel)
 }

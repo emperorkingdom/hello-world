@@ -32,19 +32,36 @@ func mergeTraffic(lists ...[]panel.UserTraffic) []panel.UserTraffic {
 	return out
 }
 
-// mergeOnlineMaps unions uid->IPs maps with dedup.
+// Bounds on the pending-online union. During a long panel outage
+// pendingOnline accumulates every distinct IP seen; a user
+// rotating IPv6 addresses (or many users behind churning NAT)
+// would grow it — and the eventual report payload — without
+// bound. Online IPs are ephemeral accounting, so dropping beyond
+// the caps beats unbounded memory/payload growth.
+const (
+	maxPendingOnlineIPsPerUser = 4096
+	maxPendingOnlineIPsTotal   = 200000
+)
+
+// mergeOnlineMaps unions uid->IPs maps with dedup, capped as above.
 func mergeOnlineMaps(maps ...map[int][]string) map[int][]string {
 	out := make(map[int][]string)
 	seen := make(map[int]map[string]bool)
+	total := 0
 	for _, m := range maps {
 		for uid, ips := range m {
 			if seen[uid] == nil {
 				seen[uid] = make(map[string]bool)
 			}
 			for _, ip := range ips {
+				if total >= maxPendingOnlineIPsTotal ||
+					len(out[uid]) >= maxPendingOnlineIPsPerUser {
+					continue
+				}
 				if !seen[uid][ip] {
 					seen[uid][ip] = true
 					out[uid] = append(out[uid], ip)
+					total++
 				}
 			}
 		}

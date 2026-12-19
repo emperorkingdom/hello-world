@@ -5,6 +5,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/emperorkingdom/hello-world/conf"
@@ -114,8 +115,15 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	log.Info("Nodes started")
 	xdns := os.Getenv("XRAY_DNS_PATH")
 	sdns := os.Getenv("SING_DNS_PATH")
+	// reloadMu serializes config reload (watch goroutine) against
+	// shutdown (signal path): both close/start nodes and swap vc,
+	// and racing them could double-close controllers or leak the
+	// freshly started core.
+	var reloadMu sync.Mutex
 	if watch {
 		err = c.Watch(config, xdns, sdns, func() {
+			reloadMu.Lock()
+			defer reloadMu.Unlock()
 			nodes.Close()
 			err = vc.Close()
 			if err != nil {
@@ -155,8 +163,10 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		osSignals := make(chan os.Signal, 1)
 		signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
 		<-osSignals
+		reloadMu.Lock()
 		// Close nodes first so controllers can drain and report
 		// their final traffic before the core goes away.
 		nodes.Close()
+		reloadMu.Unlock()
 	}
 }

@@ -1,6 +1,6 @@
 # V2bX 更新说明（2026-12-19）
 
-> 当前版本 **v0.2.8-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
+> 当前版本 **v0.2.9-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
 
 原仓库：https://github.com/wyx2685/V2bX ，HEAD 71277de（2025-12-03），一年多未更新。
 本次原则：**稳定性压倒一切**。能安全升的升，会破坏功能的坚决不升，并说明原因。
@@ -532,3 +532,83 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   install.sh 指向 v0.2.8-wei，包
   V2bX-wei-linux-amd64.tar.gz SHA256
   3088f8115123dfb5ee09293c53f6245e3d9d017c5dca8f27a1aabaac4b1d6df0。
+
+### v0.2.9-wei（2026-12-19 晚，并发竞态 + 资源上限 + 异常注入）
+
+- **限速 bucket 并发竞态**（limiter）：同用户并发首连各自创建
+  bucket 并各自使用，有效速率按竞态连接数倍增。改
+  LoadOrStore/CAS 收敛到单 bucket，速率变更原子替换。
+- **在线表竞态**（limiter）：CheckLimit 与在线排空
+  （GetOnlineDevice）/删用户（UpdateUser）无同步，IP 可加进
+  已被排空/删除的孤儿 map，在线不上报、设备数不计。加
+  onlineMu 串行化（锁序 mu→onlineMu，alive 读取在锁外）；
+  OldUserOnline 改 uid|IP 键（同 NAT 双用户互覆条目致重连
+  误拒，且异 uid 旧条目曾短路设备检查）。
+- **节点级 DeviceLimit 死配置接通**：LimitConfig.DeviceLimit
+  （IPLimit）此前只解析钳制从不执行，现按节点/用户较小非零
+  生效（同 SpeedLimit 语义）；ConnLimit 仍无执行路径，设置时
+  启动打 Warn 明示忽略，不再假装有上限。生产配置未设
+  LimitConfig，无行为变化。
+- **动态限速 hy2 长连接**：UpdateDynamicSpeedLimit 删除缓存
+  bucket，hy2 LogTraffic 缺 bucket 预检改查
+  SpeedLimitApplies（含动态限速），动态-only 限速对长连接
+  生效（此前永不重建 bucket）。
+- **周期任务 panic 恢复**（common/task）：monitor/report/
+  renew/speedchecker 任一 panic 此前崩全进程所有节点；现
+  recover+记日志（堆栈 debug 级），下周期重试。
+- **monitor 单飞 + 并行拉取**：nodeInfoMonitor 加 TryLock
+  单飞（重启与慢拉取重叠时旧数据乱序应用/etag 互吃）；节点
+  配置/用户/alive 三接口并发拉取，慢面板单周期最坏约
+  30s→10s（过期用户更快下线）。应用失败日志（坏规则/坏
+  证书/端口冲突每轮重试）改限频；pendingOnline 上限
+  （每用户 4096 IP、总 20 万，面板长断不无界增长）；alive
+  map 远超用户数时裁剪到已知 uid。
+- **面板异常数据**：tls/security 非法值（如 3）拒绝同步
+  （此前三核当明文，TLS/Reality 节点静默降级 cleartext）；
+  routes 总数上限 20000、action_value 上限 4096、未知
+  action 告警按类型聚合（此前每条一条日志刷屏）；
+  sanitizeUsers 丢行告警限频。
+- **xray 删用户墓碑**：LinkManager CloseAll 后保留墓碑条目，
+  删用户前已过 limiter 检查的在途连接 AddLink 失败被拒，
+  不能复活/泄漏；AddUsers 成功后 CAS 重置墓碑。dispatcher
+  拒绝日志限频（limited/no-limiter/domain/protocol，同 sing
+  hook）；AddUsers/GetUserManager/remove* nil 防护；面板 DNS
+  注册移到 AddNode 成功后（失败不再残留共享 DNS 注册表）。
+- **sing 类型断言防护**：AddUsers 先比对 inbound Type，
+  DelUsers 类型不匹配只做本地清理，不再 panic。
+- **selector 同 tag 并发 AddNode**：预留表 + 预留后复查，
+  并发同 tag 恰一成功（此前 check-then-act 双注册）。
+- **hy2 资源/日志**：masquerade TCP http.Server 加
+  ReadHeader/Idle 超时与 MaxHeaderBytes（slow-loris 占
+  fd/goroutine）；证书重载按文件 stamp 缓存（每握手解析
+  X509 可被握手洪泛打 CPU/IO，损坏对也缓存 stamp 回退旧
+  证书）；AddNode 旧节点关闭移出 h.mu（masq shutdown 秒级
+  阻塞曾卡住所有 hy2 节点 AddUsers/流量）；LogTraffic/
+  serverLogger limiter 错误日志限频；limitOutbound nil
+  RequestInfo 防护。cmd 配置重载与信号关闭加互斥。
+- 新增测试：limiter 并发 bucket 单例/在线排空竞态/节点
+  DeviceLimit/NAT 双用户/动态限速、task panic 恢复与重启
+  churn、monitor 并行拉取与单飞、alive 裁剪、pending 上限、
+  用户集剧变 diff、selector 并发同 tag、LinkManager 墓碑与
+  并发、hy2 证书 stamp 缓存与流追踪 churn、panel 非法
+  security/routes 上限。CheckLimit 同 IP 快路径 162→179ns/op
+  （onlineMu），可接受。
+- 验证：全内核 tags 构建 v0.2.9-wei（ldflags 版本号 +
+  strip）+ `go vet ./...` 干净 + 全包测试全过 + 定向 race
+  （api/panel、node、limiter、core、core/hy2、core/sing、
+  core/xray、dispatcher、common/task、counter、rate，全
+  tags）全过；FuzzAuditRouteParsing 30s 无新崩溃。143 独立
+  测试实例（节点 101-107 + 113-116，11 节点）十协议
+  （xray VLESS/Trojan/SS/SS2022、hy2 专用核、sing VMess/
+  Trojan/SS/VLESS Reality/Hy2）实连各下载 2MB 全通，5 用户
+  并发各下载 3MB 全通，RSS 约 85MB，日志无 panic，测完已
+  停实例，V2bX-test 未动。
+- 生产香港.3 已换 v0.2.9-wei（2026-12-19 22:32:20 CST，
+  2750 用户同步，监听 14452；v0.2.8 备份
+  /usr/local/V2bX/V2bX.bak-v0.2.8-wei-20261219223219，失败
+  可回滚）。2 测试用户并发实连各下载 2MB 全通
+  （约 0.38/0.52s），22:33 流量/在线上报正常（2 用户），
+  journal 无 error/panic，V2bX-test 未动。
+  install.sh 指向 v0.2.9-wei，包
+  V2bX-wei-linux-amd64.tar.gz SHA256
+  e2f83a529356df84feed59ef6a50b4b0ea35f12ab8eb0f2b122fb9ca1112f6dd。

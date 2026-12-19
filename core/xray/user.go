@@ -16,6 +16,9 @@ import (
 )
 
 func (c *Xray) GetUserManager(tag string) (proxy.UserManager, error) {
+	if c.ihm == nil {
+		return nil, fmt.Errorf("xray core not started (handler not found: %s)", tag)
+	}
 	handler, err := c.ihm.GetHandler(context.Background(), tag)
 	if err != nil {
 		return nil, fmt.Errorf("no such inbound tag: %s", err)
@@ -78,9 +81,12 @@ func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) e
 				tc.Delete(user)
 			}
 			if v, ok := c.dispatcher.LinkManagers.Load(user); ok {
-				lm := v.(*dispatcher.LinkManager)
-				lm.CloseAll()
-				c.dispatcher.LinkManagers.Delete(user)
+				// CloseAll leaves a tombstone in the map: deleting
+				// the entry let a connection that passed the
+				// limiter check just before deletion register a
+				// fresh manager and survive. AddUsers resets the
+				// tombstone when the user is re-added.
+				v.(*dispatcher.LinkManager).CloseAll()
 			}
 		}
 	}
@@ -136,16 +142,25 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 // are aggregated, and uidMap is only written for users that are
 // actually in the inbound, so failures leave no ghost mappings.
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
+	if p == nil || p.NodeInfo == nil {
+		return 0, fmt.Errorf("add users: missing node info")
+	}
 	var users []*protocol.User
 	infos := p.Users
 	switch p.NodeInfo.Type {
 	case "vmess":
 		users = buildVmessUsers(p.Tag, p.Users)
 	case "vless":
+		if p.VAllss == nil {
+			return 0, fmt.Errorf("add users: vless node %q missing v2ray params", p.Tag)
+		}
 		users = buildVlessUsers(p.Tag, p.Users, p.VAllss.Flow)
 	case "trojan":
 		users = buildTrojanUsers(p.Tag, p.Users)
 	case "shadowsocks":
+		if p.Shadowsocks == nil {
+			return 0, fmt.Errorf("add users: shadowsocks node %q missing params", p.Tag)
+		}
 		users, infos = buildSSUsers(p.Tag,
 			p.Users,
 			p.Shadowsocks.Cipher,
@@ -160,6 +175,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	c.users.mapLock.Lock()
 	defer c.users.mapLock.Unlock()
 	var errs []error
+	var addedEmails []string
 	for i, u := range users {
 		if man.GetUser(context.Background(), u.Email) != nil {
 			// Already added by an earlier (partially failed) call.
@@ -167,6 +183,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 			// belongs to a different uid.
 			c.users.uidMap[u.Email] = infos[i].Id
 			added++
+			addedEmails = append(addedEmails, u.Email)
 			continue
 		}
 		mUser, err := u.ToMemoryUser()
@@ -178,6 +195,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 			if isUserAlreadyExists(err) {
 				c.users.uidMap[u.Email] = infos[i].Id
 				added++
+				addedEmails = append(addedEmails, u.Email)
 				continue
 			}
 			errs = append(errs, fmt.Errorf("add user %s: %w", u.Email, err))
@@ -185,6 +203,15 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 		}
 		c.users.uidMap[u.Email] = infos[i].Id
 		added++
+		addedEmails = append(addedEmails, u.Email)
+	}
+	if c.dispatcher != nil {
+		// Only users actually in the inbound get their tombstone
+		// reset; a failed add must not resurrect link tracking
+		// for a deleted user's in-flight connection.
+		for _, email := range addedEmails {
+			c.dispatcher.ResetLinkManager(email)
+		}
 	}
 	return added, errors.Join(errs...)
 }
