@@ -6,6 +6,7 @@ import (
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/counter"
+	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/core"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/anytls"
@@ -26,7 +27,7 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
 	for i := range p.Users {
-		b.users.uidMap[p.Users[i].Uuid] = p.Users[i].Id
+		b.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
 	}
 	switch p.NodeInfo.Type {
 	case "vless":
@@ -54,8 +55,14 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 			var password = p.Users[i].Uuid
 			switch p.Shadowsocks.Cipher {
 			case "2022-blake3-aes-128-gcm":
+				if len(password) < 16 {
+					return 0, errors.New("uuid too short for shadowsocks 2022 cipher")
+				}
 				password = base64.StdEncoding.EncodeToString([]byte(password[:16]))
 			case "2022-blake3-aes-256-gcm":
+				if len(password) < 32 {
+					return 0, errors.New("uuid too short for shadowsocks 2022 cipher")
+				}
 				password = base64.StdEncoding.EncodeToString([]byte(password[:32]))
 			}
 			us[i] = option.ShadowsocksUser{
@@ -124,10 +131,13 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int64) {
 	if v, ok := b.hookServer.counter.Load(tag); ok {
 		c := v.(*counter.TrafficCounter)
-		up = c.GetUpCount(uuid)
-		down = c.GetDownCount(uuid)
 		if reset {
-			c.Reset(uuid)
+			if v2, ok := c.Counters.Load(uuid); ok {
+				up, down = v2.(*counter.TrafficStorage).Drain()
+			}
+		} else {
+			up = c.GetUpCount(uuid)
+			down = c.GetDownCount(uuid)
 		}
 		return
 	}
@@ -136,39 +146,42 @@ func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int6
 
 func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
-	hook := b.hookServer
 	b.users.mapLock.RLock()
 	defer b.users.mapLock.RUnlock()
-	if v, ok := hook.counter.Load(tag); ok {
+	if v, ok := b.hookServer.counter.Load(tag); ok {
 		c := v.(*counter.TrafficCounter)
 		c.Counters.Range(func(key, value interface{}) bool {
 			uuid := key.(string)
+			uid := b.users.uidMap[format.UserTag(tag, uuid)]
+			if uid == 0 {
+				c.Delete(uuid)
+				return true
+			}
 			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > b.nodeReportMinTrafficBytes[tag] {
-				if reset {
-					traffic.UpCounter.Store(0)
-					traffic.DownCounter.Store(0)
-				}
-				if b.users.uidMap[uuid] == 0 {
-					c.Delete(uuid)
+			var up, down int64
+			if reset {
+				var ok bool
+				up, down, ok = traffic.DrainAbove(b.nodeReportMinTrafficBytes[tag])
+				if !ok {
 					return true
 				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      b.users.uidMap[uuid],
-					Upload:   up,
-					Download: down,
-				})
+			} else {
+				up = traffic.UpCounter.Load()
+				down = traffic.DownCounter.Load()
+				if up+down <= b.nodeReportMinTrafficBytes[tag] {
+					return true
+				}
 			}
+			trafficSlice = append(trafficSlice, panel.UserTraffic{
+				UID: uid, Upload: up, Download: down,
+			})
 			return true
 		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
-		}
-		return trafficSlice, nil
 	}
-	return nil, nil
+	if len(trafficSlice) == 0 {
+		return nil, nil
+	}
+	return trafficSlice, nil
 }
 
 type UserDeleter interface {
@@ -195,6 +208,8 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 			del = i.(*hysteria2.Inbound)
 		case "anytls":
 			del = i.(*anytls.Inbound)
+		default:
+			return errors.New("unsupported node type: " + info.Type)
 		}
 	} else {
 		return errors.New("the inbound not found")
@@ -207,7 +222,7 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 			c := v.(*counter.TrafficCounter)
 			c.Delete(users[i].Uuid)
 		}
-		delete(b.users.uidMap, users[i].Uuid)
+		delete(b.users.uidMap, format.UserTag(tag, users[i].Uuid))
 		uuids[i] = users[i].Uuid
 	}
 	err := del.DelUsers(uuids)

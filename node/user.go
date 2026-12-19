@@ -7,15 +7,51 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// mergeTraffic sums traffic entries by UID.
+func mergeTraffic(lists ...[]panel.UserTraffic) []panel.UserTraffic {
+	byUID := make(map[int]*panel.UserTraffic)
+	var order []int
+	for _, list := range lists {
+		for _, t := range list {
+			if e, ok := byUID[t.UID]; ok {
+				e.Upload += t.Upload
+				e.Download += t.Download
+			} else {
+				cp := t
+				byUID[t.UID] = &cp
+				order = append(order, t.UID)
+			}
+		}
+	}
+	out := make([]panel.UserTraffic, 0, len(order))
+	for _, uid := range order {
+		out = append(out, *byUID[uid])
+	}
+	return out
+}
+
+// drainTrafficToPending moves currently counted traffic into the
+// pending buffer before users/node are deleted, so it is not lost.
+func (c *Controller) drainTrafficToPending() {
+	t, err := c.server.GetUserTrafficSlice(c.tag, true)
+	if err == nil && len(t) > 0 {
+		c.pendingTraffic = mergeTraffic(c.pendingTraffic, t)
+	}
+}
+
 func (c *Controller) reportUserTrafficTask() (err error) {
-	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, true)
+	drained, _ := c.server.GetUserTrafficSlice(c.tag, true)
+	userTraffic := mergeTraffic(c.pendingTraffic, drained)
+	c.pendingTraffic = nil
 	if len(userTraffic) > 0 {
 		err = c.apiClient.ReportUserTraffic(userTraffic)
 		if err != nil {
+			// Keep for next report instead of dropping drained traffic.
+			c.pendingTraffic = userTraffic
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Info("Report user traffic failed")
+			}).Info("Report user traffic failed, will retry")
 		} else {
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
 			log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)

@@ -65,32 +65,36 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 		c := v.(*counter.TrafficCounter)
 		c.Counters.Range(func(key, value interface{}) bool {
 			email := key.(string)
+			uid := x.users.uidMap[email]
+			if uid == 0 {
+				c.Delete(email)
+				return true
+			}
 			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > x.nodeReportMinTrafficBytes[tag] {
-				if reset {
-					traffic.UpCounter.Store(0)
-					traffic.DownCounter.Store(0)
-				}
-				if x.users.uidMap[email] == 0 {
-					c.Delete(email)
+			var up, down int64
+			if reset {
+				var ok bool
+				up, down, ok = traffic.DrainAbove(x.nodeReportMinTrafficBytes[tag])
+				if !ok {
 					return true
 				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      x.users.uidMap[email],
-					Upload:   up,
-					Download: down,
-				})
+			} else {
+				up = traffic.UpCounter.Load()
+				down = traffic.DownCounter.Load()
+				if up+down <= x.nodeReportMinTrafficBytes[tag] {
+					return true
+				}
 			}
+			trafficSlice = append(trafficSlice, panel.UserTraffic{
+				UID: uid, Upload: up, Download: down,
+			})
 			return true
 		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
-		}
-		return trafficSlice, nil
 	}
-	return nil, nil
+	if len(trafficSlice) == 0 {
+		return nil, nil
+	}
+	return trafficSlice, nil
 }
 
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {

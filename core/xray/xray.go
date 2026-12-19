@@ -45,8 +45,12 @@ type UserMap struct {
 }
 
 func New(c *conf.CoreConfig) (vCore.Core, error) {
+	server, err := getCore(c.XrayConfig)
+	if err != nil {
+		return nil, err
+	}
 	return &Xray{
-		Server: getCore(c.XrayConfig),
+		Server: server,
 		users: &UserMap{
 			uidMap: make(map[string]int),
 		},
@@ -67,7 +71,7 @@ func parseConnectionConfig(c *conf.XrayConnectionConfig) (policy *coreConf.Polic
 	return
 }
 
-func getCore(c *conf.XrayConfig) *core.Instance {
+func getCore(c *conf.XrayConfig) (*core.Instance, error) {
 	os.Setenv("XRAY_LOCATION_ASSET", c.AssetPath)
 	// Log Config
 	coreLogConfig := &coreConf.LogConfig{
@@ -93,33 +97,33 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	}
 	dnsConfig, err := coreDnsConfig.Build()
 	if err != nil {
-		log.WithField("err", err).Panic("Failed to understand DNS config, Please check: https://xtls.github.io/config/dns.html for help")
+		return nil, fmt.Errorf("Failed to understand DNS config, Please check: https://xtls.github.io/config/dns.html for help: %w", err)
 	}
 	// Routing config
 	coreRouterConfig := &coreConf.RouterConfig{}
 	if c.RouteConfigPath != "" {
 		data, err := os.ReadFile(c.RouteConfigPath)
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to read Routing config file")
+			return nil, fmt.Errorf("Failed to read Routing config file: %w", err)
 		} else {
 			if err = json.Unmarshal(data, coreRouterConfig); err != nil {
-				log.WithField("err", err).Panic("Failed to unmarshal Routing config")
+				return nil, fmt.Errorf("Failed to unmarshal Routing config: %w", err)
 			}
 		}
 	}
 	routeConfig, err := coreRouterConfig.Build()
 	if err != nil {
-		log.WithField("err", err).Panic("Failed to understand Routing config. Please check: https://xtls.github.io/config/routing.html for help")
+		return nil, fmt.Errorf("Failed to understand Routing config. Please check: https://xtls.github.io/config/routing.html for help: %w", err)
 	}
 	// Custom Inbound config
 	var coreCustomInboundConfig []coreConf.InboundDetourConfig
 	if c.InboundConfigPath != "" {
 		data, err := os.ReadFile(c.InboundConfigPath)
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to read Custom Inbound config file")
+			return nil, fmt.Errorf("Failed to read Custom Inbound config file: %w", err)
 		} else {
 			if err = json.Unmarshal(data, &coreCustomInboundConfig); err != nil {
-				log.WithField("err", err).Panic("Failed to unmarshal Custom Inbound config")
+				return nil, fmt.Errorf("Failed to unmarshal Custom Inbound config: %w", err)
 			}
 		}
 	}
@@ -127,7 +131,7 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	for _, config := range coreCustomInboundConfig {
 		oc, err := config.Build()
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to understand Inbound config. Please check: https://xtls.github.io/config/inbound.html for help")
+			return nil, fmt.Errorf("Failed to understand Inbound config. Please check: https://xtls.github.io/config/inbound.html for help: %w", err)
 		}
 		inBoundConfig = append(inBoundConfig, oc)
 	}
@@ -136,10 +140,10 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	if c.OutboundConfigPath != "" {
 		data, err := os.ReadFile(c.OutboundConfigPath)
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to read Custom Outbound config file")
+			return nil, fmt.Errorf("Failed to read Custom Outbound config file: %w", err)
 		} else {
 			if err = json.Unmarshal(data, &coreCustomOutboundConfig); err != nil {
-				log.WithField("err", err).Panic("Failed to unmarshal Custom Outbound config")
+				return nil, fmt.Errorf("Failed to unmarshal Custom Outbound config: %w", err)
 			}
 		}
 	}
@@ -147,7 +151,7 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	for _, config := range coreCustomOutboundConfig {
 		oc, err := config.Build()
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to understand Outbound config, Please check: https://xtls.github.io/config/outbound.html for help")
+			return nil, fmt.Errorf("Failed to understand Outbound config, Please check: https://xtls.github.io/config/outbound.html for help: %w", err)
 		}
 		outBoundConfig = append(outBoundConfig, oc)
 	}
@@ -173,10 +177,10 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	}
 	server, err := core.New(config)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to create instance")
+		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
 	log.Info("Xray Core Version: ", core.Version())
-	return server
+	return server, nil
 }
 
 // Start the Xray

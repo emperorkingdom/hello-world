@@ -13,11 +13,14 @@ import (
 )
 
 type Controller struct {
-	server                    vCore.Core
-	apiClient                 *panel.Client
-	tag                       string
-	limiter                   *limiter.Limiter
-	traffic                   map[string]int64
+	server    vCore.Core
+	apiClient *panel.Client
+	tag       string
+	limiter   *limiter.Limiter
+	traffic   map[string]int64
+	// pendingTraffic holds drained traffic whose report to the panel
+	// failed; it is merged into the next report instead of being lost.
+	pendingTraffic            []panel.UserTraffic
 	userList                  []panel.UserInfo
 	aliveMap                  map[int]int
 	info                      *panel.NodeInfo
@@ -81,6 +84,7 @@ func (c *Controller) Start() error {
 	// Add new tag
 	err = c.server.AddNode(c.tag, node, c.Options)
 	if err != nil {
+		limiter.DeleteLimiter(c.tag)
 		return fmt.Errorf("add new node error: %s", err)
 	}
 	added, err := c.server.AddUsers(&vCore.AddUsersParams{
@@ -89,6 +93,8 @@ func (c *Controller) Start() error {
 		NodeInfo: node,
 	})
 	if err != nil {
+		_ = c.server.DelNode(c.tag)
+		limiter.DeleteLimiter(c.tag)
 		return fmt.Errorf("add users error: %s", err)
 	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)

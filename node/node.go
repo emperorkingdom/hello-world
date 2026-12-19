@@ -19,28 +19,34 @@ func New() *Node {
 }
 
 func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
-	n.controllers = make([]*Controller, len(nodes))
+	n.controllers = nil
 	for i := range nodes {
 		p, err := panel.New(&nodes[i].ApiConfig)
 		if err != nil {
+			n.Close()
 			return err
 		}
-		// Register controller service
-		n.controllers[i] = NewController(core, p, &nodes[i].Options)
-		err = n.controllers[i].Start()
-		if err != nil {
+		c := NewController(core, p, &nodes[i].Options)
+		if err = c.Start(); err != nil {
+			// Close already-started controllers; leaving nil entries
+			// in the slice made Close() panic.
+			n.Close()
 			return fmt.Errorf("start node controller [%s-%s-%d] error: %s",
 				nodes[i].ApiConfig.APIHost,
 				nodes[i].ApiConfig.NodeType,
 				nodes[i].ApiConfig.NodeID,
 				err)
 		}
+		n.controllers = append(n.controllers, c)
 	}
 	return nil
 }
 
 func (n *Node) Close() {
 	for _, c := range n.controllers {
+		if c == nil {
+			continue
+		}
 		if err := c.Close(); err != nil {
 			// Do not panic: remaining controllers still need to close.
 			log.WithError(err).Error("close node controller error")

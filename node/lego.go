@@ -107,18 +107,26 @@ func (l *Lego) CreateCert() (err error) {
 }
 
 func (l *Lego) RenewCert() error {
-	file, err := os.ReadFile(l.config.CertFile)
+	file, err := os.ReadFile(l.parseParams(l.config.CertFile))
 	if err != nil {
 		return fmt.Errorf("read cert file error: %s", err)
 	}
-	if e, err := l.CheckCert(file); !e {
-		return nil
-	} else if err != nil {
+	need, err := l.CheckCert(file)
+	if err != nil {
 		return fmt.Errorf("check cert error: %s", err)
+	}
+	if !need {
+		return nil
+	}
+	// Renew needs the existing private key; without it lego fails.
+	keyPEM, err := os.ReadFile(l.parseParams(l.config.KeyFile))
+	if err != nil {
+		return fmt.Errorf("read key file error: %s", err)
 	}
 	res, err := l.client.Certificate.Renew(certificate.Resource{
 		Domain:      l.config.CertDomain,
 		Certificate: file,
+		PrivateKey:  keyPEM,
 	}, true, false, "")
 	if err != nil {
 		return err
@@ -159,7 +167,7 @@ func (l *Lego) writeCert(certificates *certificate.Resource) error {
 	if err != nil {
 		return fmt.Errorf("check path error: %s", err)
 	}
-	err = os.WriteFile(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0644)
+	err = os.WriteFile(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0600)
 	if err != nil {
 		return err
 	}
@@ -244,21 +252,33 @@ func (u *User) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("check path error: %s", err)
 	}
-	u.KeyEncoded, _ = EncodePrivate(u.key.(*ecdsa.PrivateKey))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	ecKey, ok := u.key.(*ecdsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("user key is not ECDSA")
+	}
+	encoded, err := EncodePrivate(ecKey)
 	if err != nil {
 		return err
 	}
-	err = json.NewEncoder(f).Encode(u)
+	u.KeyEncoded = encoded
+	defer func() { u.KeyEncoded = "" }()
+	// Contains the account private key: 0600.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := json.NewEncoder(f).Encode(u); err != nil {
 		return fmt.Errorf("marshal json error: %s", err)
 	}
-	u.KeyEncoded = ""
 	return nil
 }
 
 func (u *User) DecodePrivate(pemEncodedPriv string) (*ecdsa.PrivateKey, error) {
 	blockPriv, _ := pem.Decode([]byte(pemEncodedPriv))
+	if blockPriv == nil {
+		return nil, fmt.Errorf("decode private key pem error")
+	}
 	x509EncodedPriv := blockPriv.Bytes
 	privateKey, err := x509.ParseECPrivateKey(x509EncodedPriv)
 	return privateKey, err

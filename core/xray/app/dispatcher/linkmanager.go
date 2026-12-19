@@ -39,7 +39,14 @@ func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 }
 
 func (m *LinkManager) CloseAll() {
-	for w, r := range m.links {
+	// Snapshot under lock, close outside it: ManagedWriter.Close
+	// calls RemoveWriter which takes the same lock. Iterating the
+	// map unlocked raced with AddLink/RemoveWriter (fatal error).
+	m.mu.Lock()
+	links := m.links
+	m.links = make(map[*ManagedWriter]buf.Reader)
+	m.mu.Unlock()
+	for w, r := range links {
 		common.Close(w)
 		common.Interrupt(r)
 	}

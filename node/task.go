@@ -39,7 +39,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 			_ = c.renewCertPeriodic.Start(true)
 		}
 	}
-	if c.LimitConfig.EnableDynamicSpeedLimit {
+	if c.LimitConfig.EnableDynamicSpeedLimit && c.LimitConfig.DynamicSpeedLimitConfig != nil {
 		c.traffic = make(map[string]int64)
 		c.dynamicSpeedLimitPeriodic = &task.Task{
 			Interval: time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.Periodic) * time.Second,
@@ -84,30 +84,32 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			c.userList = newU
 		}
 		c.traffic = make(map[string]int64)
-		// Remove old node
+		// Drain counted traffic before deleting the node so it can
+		// still be reported on the next push.
+		c.drainTrafficToPending()
+		oldTag := c.tag
 		log.WithField("tag", c.tag).Info("Node changed, reload")
 		err = c.server.DelNode(c.tag)
 		if err != nil {
+			// Do not panic the whole process for one node; keep the
+			// old node running and retry on the next pull. Note the
+			// panel etag was already committed, so force re-fetch by
+			// relying on user-list changes; log loudly.
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Panic("Delete node failed")
+			}).Error("Delete node failed, will retry next pull")
+			c.apiClient.ResetNodeEtag()
 			return nil
 		}
-
-		// Update limiter
 		if len(c.Options.Name) == 0 {
 			c.tag = c.buildNodeTag(newN)
-			// Remove Old limiter
-			limiter.DeleteLimiter(c.tag)
-			// Add new Limiter
-			l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, newA)
-			c.limiter = l
 		}
-		// update alive list
-		if newA != nil {
-			c.limiter.AliveList = newA
-		}
+		// Always rebuild the limiter with the fresh user list. With a
+		// custom Name this was skipped before, freezing the user set.
+		limiter.DeleteLimiter(oldTag)
+		c.limiter = limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, newA)
+		c.limiter.SetAliveList(newA)
 		// Update rule
 		err = c.limiter.UpdateRule(&newN.Rules)
 		if err != nil {
@@ -115,6 +117,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 				"tag": c.tag,
 				"err": err,
 			}).Error("Update Rule failed")
+			c.apiClient.ResetNodeEtag()
 			return nil
 		}
 
@@ -126,6 +129,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 					"tag": c.tag,
 					"err": err,
 				}).Error("Request cert failed")
+				c.apiClient.ResetNodeEtag()
 				return nil
 			}
 		}
@@ -135,7 +139,8 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Panic("Add node failed")
+			}).Error("Add node failed")
+			c.apiClient.ResetNodeEtag()
 			return nil
 		}
 		_, err = c.server.AddUsers(&vCore.AddUsersParams{
@@ -148,18 +153,19 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 				"tag": c.tag,
 				"err": err,
 			}).Error("Add users failed")
+			c.apiClient.ResetNodeEtag()
 			return nil
 		}
 		// Check interval
-		if c.nodeInfoMonitorPeriodic.Interval != newN.PullInterval &&
+		if c.nodeInfoMonitorPeriodic.GetInterval() != newN.PullInterval &&
 			newN.PullInterval != 0 {
-			c.nodeInfoMonitorPeriodic.Interval = newN.PullInterval
+			c.nodeInfoMonitorPeriodic.SetInterval(newN.PullInterval)
 			c.nodeInfoMonitorPeriodic.Close()
 			_ = c.nodeInfoMonitorPeriodic.Start(false)
 		}
-		if c.userReportPeriodic.Interval != newN.PushInterval &&
+		if c.userReportPeriodic.GetInterval() != newN.PushInterval &&
 			newN.PushInterval != 0 {
-			c.userReportPeriodic.Interval = newN.PullInterval
+			c.userReportPeriodic.SetInterval(newN.PushInterval)
 			c.userReportPeriodic.Close()
 			_ = c.userReportPeriodic.Start(false)
 		}
@@ -167,23 +173,21 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// exit
 		return nil
 	}
-	// update alive list
-	if newA != nil {
-		c.limiter.AliveList = newA
-	}
+	c.limiter.SetAliveList(newA)
 	// node no changed, check users
 	if len(newU) == 0 {
 		return nil
 	}
 	deleted, added := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
-		// have deleted users
+		c.drainTrafficToPending()
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Delete users failed")
+			c.apiClient.ResetUserEtag()
 			return nil
 		}
 	}
@@ -199,6 +203,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 				"tag": c.tag,
 				"err": err,
 			}).Error("Add users failed")
+			c.apiClient.ResetUserEtag()
 			return nil
 		}
 	}
