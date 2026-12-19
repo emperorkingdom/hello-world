@@ -125,6 +125,25 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 	return nil
 }
 
+// CloseChild closes and unregisters a single child component previously
+// started through Start. Added for V2bX dynamic inbound removal: inbounds
+// register their listener/TLS cleanups on their child scope, so closing the
+// child is what actually stops the listener. The cleanup closure appended
+// to the parent in Start remains but becomes a no-op (child.Close is
+// idempotent), so parent Close stays safe.
+func (s *Scope) CloseChild(component Lifecycle) error {
+	s.access.Lock()
+	child, found := s.children[component]
+	if found {
+		delete(s.children, component)
+	}
+	s.access.Unlock()
+	if !found {
+		return nil
+	}
+	return child.Close()
+}
+
 func (s *Scope) Close() error {
 	s.access.Lock()
 	s.cancel()

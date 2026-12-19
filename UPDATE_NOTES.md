@@ -141,3 +141,52 @@ box.Context 证书注册表参数；sing SS MultiInbound users 字段、reality 
 五协议实连出口正确、流量上报、用户增删同步（约 60 秒周期）均通过；测完已清理实例，
 生产香港.3 与 V2bX-test 全程未动。注意：xray 新版 Reality 需较新客户端，
 旧 sing-box 客户端握手失败，新版客户端正常。
+
+## v0.2.0-wei 生产事故与修复（2026-12-19 下午，持续排查中）
+
+换生产香港.3（sing 内核 VLESS Reality，2750 用户）后一有连接就 OOM 崩溃
+（anon-rss 460MB，706MB 内存机），已立即回滚 v0.1.2-wei，生产恢复正常。
+测试实例（克隆节点 96）复现 + pprof heap 定位根因：
+
+- **vision rawInput 类型不匹配**：旧 wyx2685/sing-vmess（2025-07）的 VisionConn
+  把 TLS conn 的 rawInput 字段地址强转 *bytes.Buffer；新版 xtls/reality 的
+  rawInput 是 *bytes.Buffer 指针（旧版是 bytes.Buffer 值）。强转后 io.ReadAll
+  读垃圾内存永不 EOF，指数分配至 OOM。91-95 测试没覆盖 sing VLESS Reality
+  所以漏检。
+- 修复：上游 sing-vmess v0.2.9 vendoring 到仓库 `sing-vmess/` 子目录
+  （go.mod replace），vision_utls 增加 xtls/reality Conn 识别，
+  VisionConn.rawInput 按字段类型（指针/值）正确解引用，nil 时跳过。
+- 复测：sing VLESS Reality 实连正常，10MB 下载 36MB/s，RSS 稳定 ~81MB；
+  5 用户并发各下 2-6MB，流量分别上报误差 <0.5%，在线 5 人正确，无串号。
+
+代码审查另发现并已修 P0：sing InboundManager.Remove 不关监听（1.14 inbound
+无 Close()，清理在 child scope）→ 新增 Scope.CloseChild，Remove 真关监听，
+Create 启动失败回滚注册，hook 无 limiter 时拒绝连接（防孤儿监听免费代理）。
+
+P1/P2 修复进行中：协议层用户索引串号改 Service[string]、tuic/hy2 uid map
+加锁、删用户断连、AddUsers 去重/状态提交顺序、xray 增删幂等、uidMap
+成功后写、Controller 并发锁、compareUserList 补 DeviceLimit、hy2 socket
+泄漏/panic 路径/选核确定性。全部修完+多轮测试后发补丁版再换生产。
+
+### v0.2.1-wei 修复与复测结果（2026-12-19 下午）
+
+P1/P2 一并修复：sing 协议 Service[string] 防串号/panic、tuic/hy2 uid map
+加锁、删用户断现有连接、AddUsers 去重与状态提交顺序、xray 增删幂等、
+uidMap 成功后写、Controller 任务串行化、compareUserList 补 DeviceLimit、
+xray/sing 节点增删半成品回滚清理、hy2 socket 泄漏与 masquerade 可停、
+hy2 删用户踢连接、panic 路径防护、选核确定性。
+
+复测（修复版二进制，143 独立实例 + 生产）：
+- sing VLESS Reality / xray VLESS Reality / hy2 核心 / sing VMess(WS+TLS) /
+  Trojan / SS / sing Hy2 七协议实连 + 下载全通。
+- 5 用户并发（sing VLESS、hy2、生产香港.3）流量分别上报误差 <0.5%，
+  在线人数正确，无串号；20 并发下载全通，RSS 峰值 ~36-85MB 无 panic。
+- 面板改 sing 节点端口 14562→14563 自动重载，新端口通、旧端口关（P0 验证）。
+- 删用户约 60 秒同步后新连接被拒；限速 2Mbps 实测 ~246KB/s 生效。
+- 生产香港.3 已换 v0.2.1-wei（2750 用户同步，5 用户并发下载全通，
+  日志无 error/panic），旧版备份 /usr/local/V2bX/V2bX.bak-v0.1.2-wei-20261219144632。
+- 测试节点 96-100（测试3-*，隐藏）与测试用户 6200-6204 保留。
+
+已知限制：sing UDP 不限速、xray 上行不限速、hy2 per-user 限速视核心 API；
+面板断连时重启进程仍需面板恢复（无本地缓存，既有行为）；流量上报响应
+丢失可能重复计数（协议无幂等键）。

@@ -57,10 +57,8 @@ func (h *Hysteria2) Close() error {
 	h.mu.Unlock()
 	var firstErr error
 	for _, n := range nodes {
-		if n.Hy2server != nil {
-			if err := n.Hy2server.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		if err := n.close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr

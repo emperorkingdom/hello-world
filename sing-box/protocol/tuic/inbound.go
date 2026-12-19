@@ -31,15 +31,15 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	inbound.Adapter
-	router       adapter.ConnectionRouterEx
-	logger       log.ContextLogger
-	listener     *listener.Listener
-	tlsConfig    tls.ServerConfig
-	server       *tuic.Service[int]
-	userNameList []string
-	uidToUuid    map[int]string
-	uuidToUid    map[string]int
-	userconns    sync.Map
+	router    adapter.ConnectionRouterEx
+	logger    log.ContextLogger
+	listener  *listener.Listener
+	tlsConfig tls.ServerConfig
+	server    *tuic.Service[int]
+	users     []tuicUserEntry
+	usersMu   sync.RWMutex
+	uidToUuid map[int]string
+	userconns sync.Map
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
@@ -90,12 +90,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	var userList []int
-	var userNameList []string
-	var userUUIDList [][16]byte
-	var userPasswordList []string
-	uidToUuid := make(map[int]string, len(options.Users))
-	uuidToUid := make(map[string]int, len(options.Users))
+	entries := make([]tuicUserEntry, 0, len(options.Users))
 	for index, user := range options.Users {
 		if user.UUID == "" {
 			return nil, E.New("missing uuid for user ", index)
@@ -104,17 +99,26 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if err != nil {
 			return nil, E.Cause(err, "invalid uuid for user ", index)
 		}
-		userList = append(userList, index)
-		userNameList = append(userNameList, user.Name)
-		userUUIDList = append(userUUIDList, userUUID)
-		userPasswordList = append(userPasswordList, user.Password)
+		name := user.Name
+		if name == "" {
+			name = user.UUID
+		}
+		entries = append(entries, tuicUserEntry{
+			id:       index,
+			name:     name,
+			uuid:     userUUID,
+			uuidStr:  user.UUID,
+			password: user.Password,
+		})
 	}
-	service.UpdateUsers(userList, userUUIDList, userPasswordList)
 	inbound.server = service
-	inbound.userNameList = userNameList
-	inbound.uidToUuid = uidToUuid
-	inbound.uuidToUid = uuidToUid
+	inbound.users = entries
+	inbound.uidToUuid = make(map[int]string, len(entries))
+	for _, entry := range entries {
+		inbound.uidToUuid[entry.id] = entry.name
+	}
 	inbound.userconns = sync.Map{}
+	inbound.updateServiceLocked(entries)
 	return inbound, nil
 }
 
@@ -131,22 +135,15 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	userID, _ := auth.UserFromContext[int](ctx)
-	if userName, found := h.uidToUuid[userID]; found {
-		if userName != "" {
-			metadata.User = userName
-			h.userconns.LoadOrStore(conn, userName)
-			onClose = N.AppendClose(onClose, func(err error) {
-				h.userconns.Delete(conn)
-			})
-			h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
-		} else {
-			h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
-		}
-	} else {
+	userName, newOnClose, found := h.registerUserConn(userID, conn, onClose)
+	if !found {
 		h.logger.WarnContext(ctx, "no valid user: ", userID, " for inbound connection to ", metadata.Destination)
 		conn.Close()
 		return
 	}
+	onClose = newOnClose
+	metadata.User = userName
+	h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
@@ -163,22 +160,15 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 	userID, _ := auth.UserFromContext[int](ctx)
-	if userName, found := h.uidToUuid[userID]; found {
-		if userName != "" {
-			metadata.User = userName
-			h.userconns.LoadOrStore(conn, userName)
-			onClose = N.AppendClose(onClose, func(err error) {
-				h.userconns.Delete(conn)
-			})
-			h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
-		} else {
-			h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
-		}
-	} else {
+	userName, newOnClose, found := h.registerUserConn(userID, conn, onClose)
+	if !found {
 		h.logger.WarnContext(ctx, "no valid user: ", userID, " for inbound packet connection to ", metadata.Destination)
 		conn.Close()
 		return
 	}
+	onClose = newOnClose
+	metadata.User = userName
+	h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 

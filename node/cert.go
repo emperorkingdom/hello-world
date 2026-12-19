@@ -16,14 +16,17 @@ import (
 )
 
 func (c *Controller) renewCertTask() error {
+	c.mu.Lock()
+	tag := c.tag
+	c.mu.Unlock()
 	l, err := NewLego(c.CertConfig)
 	if err != nil {
-		log.WithField("tag", c.tag).Info("new lego error: ", err)
+		log.WithField("tag", tag).Info("new lego error: ", err)
 		return nil
 	}
 	err = l.RenewCert()
 	if err != nil {
-		log.WithField("tag", c.tag).Info("renew cert error: ", err)
+		log.WithField("tag", tag).Info("renew cert error: ", err)
 		return nil
 	}
 	return nil

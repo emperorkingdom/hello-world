@@ -3,7 +3,9 @@ package hy2
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/emperorkingdom/hello-world/api/panel"
@@ -19,6 +21,21 @@ type Hysteria2node struct {
 	EventLogger   server.EventLogger
 	TrafficLogger server.TrafficLogger
 	Auth          *V2bX
+
+	// masqServers are the optional TCP masquerade HTTP/HTTPS
+	// servers; they must be stopped when the node is deleted or
+	// their listen ports leak.
+	masqMu      sync.Mutex
+	masqServers []*http.Server
+}
+
+// close stops the QUIC server and the TCP masquerade servers.
+func (n *Hysteria2node) close() error {
+	n.stopMasqTCPServers()
+	if n.Hy2server != nil {
+		return n.Hy2server.Close()
+	}
+	return nil
 }
 
 func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
@@ -33,6 +50,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			return fmt.Errorf("failed to parse server config: %w", err)
 		}
 	}
+	auth := &V2bX{usersMap: make(map[string]int)}
 	n := &Hysteria2node{
 		Tag:    tag,
 		Logger: h.Logger,
@@ -43,9 +61,10 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		TrafficLogger: &HookServer{
 			Tag:                   tag,
 			logger:                h.Logger,
+			auth:                  auth,
 			ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
 		},
-		Auth: &V2bX{usersMap: make(map[string]int)},
+		Auth: auth,
 	}
 	hyconfig, err := n.getHyConfig(info, config, &c)
 	if err != nil {
@@ -54,12 +73,19 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 	hyconfig.Authenticator = n.Auth
 	s, err := server.NewServer(hyconfig)
 	if err != nil {
+		// getHyConfig already bound the UDP port and may have
+		// started masquerade TCP servers; release both so a
+		// retry can bind again.
+		n.stopMasqTCPServers()
+		if hyconfig.Conn != nil {
+			_ = hyconfig.Conn.Close()
+		}
 		return err
 	}
 	n.Hy2server = s
 	h.mu.Lock()
-	if old, ok := h.Hy2nodes[tag]; ok && old.Hy2server != nil {
-		_ = old.Hy2server.Close()
+	if old, ok := h.Hy2nodes[tag]; ok {
+		_ = old.close()
 	}
 	h.Hy2nodes[tag] = n
 	h.mu.Unlock()
@@ -83,8 +109,5 @@ func (h *Hysteria2) DelNode(tag string) error {
 	if !ok {
 		return errors.New("the node is not have")
 	}
-	if n.Hy2server != nil {
-		return n.Hy2server.Close()
-	}
-	return nil
+	return n.close()
 }

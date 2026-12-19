@@ -12,11 +12,22 @@ import (
 
 type Selector struct {
 	cores map[string]Core
+	// order keeps cores in config order so core selection is
+	// deterministic; iterating the map made the chosen core random
+	// when several cores support the same protocol and the node
+	// config did not specify Core/CoreName.
+	order []coreEntry
 	nodes sync.Map
+}
+
+type coreEntry struct {
+	name string
+	core Core
 }
 
 func NewSelector(c []conf.CoreConfig) (Core, error) {
 	cs := make(map[string]Core, len(c))
+	order := make([]coreEntry, 0, len(c))
 	for _, t := range c {
 		f, ok := cores[strings.ToLower(t.Type)]
 		if !ok {
@@ -26,21 +37,22 @@ func NewSelector(c []conf.CoreConfig) (Core, error) {
 		if err != nil {
 			return nil, err
 		}
-		if t.Name == "" {
-			cs[t.Type] = core1
-		} else {
-			cs[t.Name] = core1
+		name := t.Name
+		if name == "" {
+			name = t.Type
 		}
+		cs[name] = core1
+		order = append(order, coreEntry{name: name, core: core1})
 	}
 	return &Selector{
 		cores: cs,
+		order: order,
 	}, nil
 }
 
 func (s *Selector) Start() error {
-	for i := range s.cores {
-		err := s.cores[i].Start()
-		if err != nil {
+	for _, e := range s.order {
+		if err := e.core.Start(); err != nil {
 			return err
 		}
 	}
@@ -49,8 +61,8 @@ func (s *Selector) Start() error {
 
 func (s *Selector) Close() error {
 	var errs []error
-	for i := range s.cores {
-		if err := s.cores[i].Close(); err != nil {
+	for _, e := range s.order {
+		if err := e.core.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -66,6 +78,25 @@ func isSupported(protocol string, protocols []string) bool {
 	return false
 }
 
+// defaultCorePriority lists, per protocol, the core types to prefer
+// when the node config specifies neither Core nor CoreName. It keeps
+// the historical single-core behavior: hysteria2 nodes run on the
+// dedicated hysteria2 core, and vmess/vless/trojan/shadowsocks nodes
+// run on xray (the original core for them) even if a sing core is
+// also configured. sing is the fallback and the only core for
+// tuic/anytls/hysteria. Set Core/CoreName in the node config to
+// override.
+func defaultCorePriority(protocol string) []string {
+	switch protocol {
+	case "hysteria2":
+		return []string{"hysteria2", "sing"}
+	case "vmess", "vless", "trojan", "shadowsocks":
+		return []string{"xray", "sing"}
+	default:
+		return []string{"sing", "xray", "hysteria2"}
+	}
+}
+
 func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Options) error {
 	var core Core
 	if len(option.CoreName) > 0 {
@@ -73,17 +104,38 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 		if c, ok := s.cores[option.CoreName]; ok {
 			core = c
 		}
-	} else {
-		// use type to select core
-		for _, c := range s.cores {
-			if len(option.Core) == 0 {
-				if !isSupported(info.Type, c.Protocols()) {
-					continue
-				}
-			} else if option.Core != c.Type() {
-				continue
+	} else if len(option.Core) > 0 {
+		// use type to select core; first match in config order
+		for _, e := range s.order {
+			if option.Core == e.core.Type() {
+				core = e.core
+				break
 			}
-			core = c
+		}
+	} else {
+		// No core specified: deterministic priority by protocol,
+		// config order within the same core type.
+		for _, wantType := range defaultCorePriority(info.Type) {
+			for _, e := range s.order {
+				if e.core.Type() == wantType && isSupported(info.Type, e.core.Protocols()) {
+					core = e.core
+					break
+				}
+			}
+			if core != nil {
+				break
+			}
+		}
+		if core == nil {
+			// Protocol not in the priority table (or no listed
+			// core supports it): first supporting core in
+			// config order.
+			for _, e := range s.order {
+				if isSupported(info.Type, e.core.Protocols()) {
+					core = e.core
+					break
+				}
+			}
 		}
 	}
 	if core == nil {
@@ -143,25 +195,22 @@ func (s *Selector) DelUsers(users []panel.UserInfo, tag string, info *panel.Node
 
 func (s *Selector) Protocols() []string {
 	protocols := make([]string, 0)
-	for i := range s.cores {
-		protocols = append(protocols, s.cores[i].Protocols()...)
+	for _, e := range s.order {
+		protocols = append(protocols, e.core.Protocols()...)
 	}
 	return protocols
 }
 
 func (s *Selector) Type() string {
 	t := "Selector("
-	var flag bool
-	for n, c := range s.cores {
-		if flag {
+	for i, e := range s.order {
+		if i > 0 {
 			t += " "
-		} else {
-			flag = true
 		}
-		if len(n) == 0 {
-			t += c.Type()
+		if len(e.name) == 0 {
+			t += e.core.Type()
 		} else {
-			t += n
+			t += e.name
 		}
 	}
 	t += ")"

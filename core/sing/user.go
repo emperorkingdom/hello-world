@@ -24,11 +24,12 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	if !found {
 		return 0, errors.New("the inbound not found")
 	}
+	// Hold mapLock across the inbound update so Add/Del/traffic-slice
+	// stay serialized, but only write uidMap after the inbound has
+	// accepted the users: writing it first left ghost mappings (and
+	// misattributed traffic) when AddUsers failed.
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
-	for i := range p.Users {
-		b.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	switch p.NodeInfo.Type {
 	case "vless":
 		us := make([]option.VLESSUser, len(p.Users))
@@ -121,11 +122,16 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 			}
 		}
 		err = in.(*anytls.Inbound).AddUsers(us)
+	default:
+		return 0, errors.New("unsupported node type: " + p.NodeInfo.Type)
 	}
 	if err != nil {
 		return 0, err
 	}
-	return len(p.Users), err
+	for i := range p.Users {
+		b.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
+	}
+	return len(p.Users), nil
 }
 
 func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int64) {
@@ -188,6 +194,10 @@ type UserDeleter interface {
 	DelUsers(uuid []string) error
 }
 
+// DelUsers is idempotent: a missing inbound means its users are already
+// gone, so only local cleanup remains instead of an error that would
+// block every retry. Local state is dropped only after the inbound
+// delete succeeds, keeping traffic attribution intact on failure.
 func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {
 	var del UserDeleter
 	if i, found := b.box.Inbound().Get(tag); found {
@@ -211,23 +221,24 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 		default:
 			return errors.New("unsupported node type: " + info.Type)
 		}
-	} else {
-		return errors.New("the inbound not found")
 	}
 	uuids := make([]string, len(users))
+	for i := range users {
+		uuids[i] = users[i].Uuid
+	}
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
+	if del != nil {
+		if err := del.DelUsers(uuids); err != nil {
+			return err
+		}
+	}
 	for i := range users {
 		if v, ok := b.hookServer.counter.Load(tag); ok {
 			c := v.(*counter.TrafficCounter)
 			c.Delete(users[i].Uuid)
 		}
 		delete(b.users.uidMap, format.UserTag(tag, users[i].Uuid))
-		uuids[i] = users[i].Uuid
-	}
-	err := del.DelUsers(uuids)
-	if err != nil {
-		return err
 	}
 	return nil
 }

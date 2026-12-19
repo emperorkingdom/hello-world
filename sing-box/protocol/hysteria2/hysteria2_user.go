@@ -1,24 +1,119 @@
 package hysteria2
 
 import (
-	"net"
+	"io"
 
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 )
 
+type hysteria2UserEntry struct {
+	id       int
+	name     string
+	password string
+}
+
+type userConnKey struct {
+	conn io.Closer
+}
+
+// registerUserConn resolves the authenticated user id to a name and
+// records the connection under that name so DelUsers can terminate it.
+// uidToUuid is read here (connection path) and replaced wholesale by
+// Add/DelUsers (write path); both sides hold usersMu, so the map is
+// never read and written concurrently. The re-check after storing
+// closes the race with a concurrent DelUsers: either the store lands
+// before DelUsers' sweep (and gets closed there), or the user is
+// already gone from uidToUuid and the connection is rejected here.
+func (h *Inbound) registerUserConn(userID int, conn io.Closer, onClose N.CloseHandlerFunc) (string, N.CloseHandlerFunc, bool) {
+	h.usersMu.RLock()
+	userName, found := h.uidToUuid[userID]
+	h.usersMu.RUnlock()
+	if !found || userName == "" {
+		return "", onClose, false
+	}
+	key := &userConnKey{conn: conn}
+	h.userconns.Store(key, userName)
+	h.usersMu.RLock()
+	currentName, stillFound := h.uidToUuid[userID]
+	h.usersMu.RUnlock()
+	if !stillFound || currentName != userName {
+		h.userconns.Delete(key)
+		return "", onClose, false
+	}
+	return userName, N.AppendClose(onClose, func(err error) {
+		h.userconns.Delete(key)
+	}), true
+}
+
+func (h *Inbound) closeUserConns(names map[string]struct{}) {
+	h.userconns.Range(func(key, value interface{}) bool {
+		if _, found := names[value.(string)]; found {
+			key.(*userConnKey).conn.Close()
+			h.userconns.Delete(key)
+		}
+		return true
+	})
+}
+
+// updateServiceLocked pushes a fully-built entry list to the service.
+// Caller must hold usersMu (or be in construction, before sharing).
+func (h *Inbound) updateServiceLocked(entries []hysteria2UserEntry) {
+	userList := make([]int, len(entries))
+	userPasswordList := make([]string, len(entries))
+	for i, entry := range entries {
+		userList[i] = entry.id
+		userPasswordList[i] = entry.password
+	}
+	h.service.UpdateUsers(userList, userPasswordList)
+}
+
+// commitUsersLocked publishes a fully-built entry list and rebuilds the
+// id lookup map from it. Callers validate first and only commit after
+// the service accepted the list, so a failed update never leaves the
+// inbound state polluted.
+func (h *Inbound) commitUsersLocked(entries []hysteria2UserEntry) {
+	h.users = entries
+	h.uidToUuid = make(map[int]string, len(entries))
+	for _, entry := range entries {
+		h.uidToUuid[entry.id] = entry.name
+	}
+}
+
 func (h *Inbound) AddUsers(users []option.Hysteria2User, ids []int) error {
+	if len(users) != len(ids) {
+		return E.New("user count mismatch: ", len(users), " users, ", len(ids), " ids")
+	}
+	newEntries := make([]hysteria2UserEntry, len(users))
 	for i, user := range users {
-		h.userNameList = append(h.userNameList, user.Password)
-		h.uuidToUid[user.Password] = ids[i]
-		h.uidToUuid[ids[i]] = user.Password
+		name := user.Name
+		if name == "" {
+			name = user.Password
+		}
+		newEntries[i] = hysteria2UserEntry{
+			id:       ids[i],
+			name:     name,
+			password: user.Password,
+		}
 	}
-
-	indexs := make([]int, len(h.userNameList))
-	for i, uuid := range h.userNameList {
-		indexs[i] = h.uuidToUid[uuid]
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
+	merged := make([]hysteria2UserEntry, len(h.users))
+	copy(merged, h.users)
+	for _, entry := range newEntries {
+		// De-duplicate by name, password and id: re-adding an existing
+		// user replaces the old entry instead of stacking duplicates.
+		kept := merged[:0]
+		for _, existing := range merged {
+			if existing.name != entry.name && existing.password != entry.password && existing.id != entry.id {
+				kept = append(kept, existing)
+			}
+		}
+		merged = append(kept, entry)
 	}
-
-	h.service.UpdateUsers(indexs, h.userNameList)
+	h.updateServiceLocked(merged)
+	h.commitUsersLocked(merged)
 	return nil
 }
 
@@ -26,33 +121,27 @@ func (h *Inbound) DelUsers(names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-
-	toDelete := make(map[string]struct{})
+	toDelete := make(map[string]struct{}, len(names))
 	for _, name := range names {
 		toDelete[name] = struct{}{}
-		delete(h.uidToUuid, h.uuidToUid[name])
-		delete(h.uuidToUid, name)
-		h.userconns.Range(func(key, value interface{}) bool {
-			if value.(string) == name {
-				key.(net.Conn).Close()
-				h.userconns.Delete(key)
-			}
-			return true
-		})
 	}
-
-	remaining := make([]string, 0, len(h.userNameList))
-	for _, user := range h.userNameList {
-		if _, found := toDelete[user]; !found {
-			remaining = append(remaining, user)
+	h.usersMu.Lock()
+	remaining := make([]hysteria2UserEntry, 0, len(h.users))
+	deletedNames := make(map[string]struct{})
+	for _, entry := range h.users {
+		if _, found := toDelete[entry.name]; found {
+			deletedNames[entry.name] = struct{}{}
+			continue
 		}
+		if _, found := toDelete[entry.password]; found {
+			deletedNames[entry.name] = struct{}{}
+			continue
+		}
+		remaining = append(remaining, entry)
 	}
-
-	h.userNameList = remaining
-	indexs := make([]int, len(h.userNameList))
-	for i, uuid := range h.userNameList {
-		indexs[i] = h.uuidToUid[uuid]
-	}
-	h.service.UpdateUsers(indexs, h.userNameList)
+	h.updateServiceLocked(remaining)
+	h.commitUsersLocked(remaining)
+	h.usersMu.Unlock()
+	h.closeUserConns(deletedNames)
 	return nil
 }

@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/task"
@@ -15,9 +16,18 @@ import (
 type Controller struct {
 	server    vCore.Core
 	apiClient *panel.Client
-	tag       string
-	limiter   *limiter.Limiter
-	traffic   map[string]int64
+	// mu serializes the periodic tasks (nodeInfoMonitor,
+	// reportUserTrafficTask, SpeedChecker) and Close, which otherwise
+	// concurrently read/write tag, limiter, userList, info, traffic
+	// and pendingTraffic. Helpers such as drainTrafficToPending
+	// assume mu is held. Lock ordering: mu -> core/limiter/task
+	// internal locks; nothing holding those calls back into the
+	// controller, so this cannot deadlock.
+	mu      sync.Mutex
+	closed  bool
+	tag     string
+	limiter *limiter.Limiter
+	traffic map[string]int64
 	// pendingTraffic holds drained traffic whose report to the panel
 	// failed; it is merged into the next report instead of being lost.
 	pendingTraffic            []panel.UserTraffic
@@ -105,6 +115,11 @@ func (c *Controller) Start() error {
 
 // Close implement the Close() function of the service interface
 func (c *Controller) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Mark closed first: a task goroutine that is still fetching from
+	// the panel must not resurrect the node once it acquires mu.
+	c.closed = true
 	limiter.DeleteLimiter(c.tag)
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()

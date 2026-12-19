@@ -1,8 +1,6 @@
 package node
 
 import (
-	"strconv"
-
 	"github.com/emperorkingdom/hello-world/api/panel"
 	log "github.com/sirupsen/logrus"
 )
@@ -32,6 +30,7 @@ func mergeTraffic(lists ...[]panel.UserTraffic) []panel.UserTraffic {
 
 // drainTrafficToPending moves currently counted traffic into the
 // pending buffer before users/node are deleted, so it is not lost.
+// Caller must hold c.mu.
 func (c *Controller) drainTrafficToPending() {
 	t, err := c.server.GetUserTrafficSlice(c.tag, true)
 	if err == nil && len(t) > 0 {
@@ -40,6 +39,14 @@ func (c *Controller) drainTrafficToPending() {
 }
 
 func (c *Controller) reportUserTrafficTask() (err error) {
+	// Serialize with nodeInfoMonitor: both touch pendingTraffic, tag
+	// and limiter, and the monitor drains traffic into pending while
+	// deleting users/nodes.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
 	drained, _ := c.server.GetUserTrafficSlice(c.tag, true)
 	userTraffic := mergeTraffic(c.pendingTraffic, drained)
 	c.pendingTraffic = nil
@@ -95,25 +102,39 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	return nil
 }
 
+// compareUserList diffs user lists by identity and limits. A user
+// whose SpeedLimit or DeviceLimit changed, or whose uuid was reassigned
+// to a different uid, shows up as deleted+added so the core and limiter
+// entries are rebuilt; comparing only uuid+SpeedLimit silently kept the
+// old device limit / uid mapping forever.
 func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {
-	oldMap := make(map[string]int)
-	for i, user := range old {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
-		oldMap[key] = i
+	type userKey struct {
+		uuid        string
+		id          int
+		speedLimit  int
+		deviceLimit int
 	}
-
+	keyOf := func(u panel.UserInfo) userKey {
+		return userKey{u.Uuid, u.Id, u.SpeedLimit, u.DeviceLimit}
+	}
+	remaining := make(map[userKey]int, len(old))
+	for _, user := range old {
+		remaining[keyOf(user)]++
+	}
 	for _, user := range new {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
-		if _, exists := oldMap[key]; !exists {
-			added = append(added, user)
+		key := keyOf(user)
+		if remaining[key] > 0 {
+			remaining[key]--
 		} else {
-			delete(oldMap, key)
+			added = append(added, user)
 		}
 	}
-
-	for _, index := range oldMap {
-		deleted = append(deleted, old[index])
+	for _, user := range old {
+		key := keyOf(user)
+		if remaining[key] > 0 {
+			remaining[key]--
+			deleted = append(deleted, user)
+		}
 	}
-
 	return deleted, added
 }

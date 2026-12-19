@@ -37,7 +37,9 @@ type Inbound struct {
 	listener  *listener.Listener
 	service   *anytls.Service
 	userconns sync.Map
-	uuidlist  []string
+	users     []anytls.User
+	usersMu   sync.RWMutex
+	userSet   map[string]struct{}
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
@@ -79,12 +81,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Listen:            options.ListenOptions,
 		ConnectionHandler: inbound,
 	})
-	uuidlist := make([]string, 0, len(options.Users))
-	for _, user := range options.Users {
-		uuidlist = append(uuidlist, user.Name)
-	}
 	inbound.userconns = sync.Map{}
-	inbound.uuidlist = uuidlist
+	inbound.users = common.Map(options.Users, func(it option.AnyTLSUser) anytls.User {
+		return anytls.User(it)
+	})
+	inbound.userSet = make(map[string]struct{}, len(inbound.users))
+	for _, user := range inbound.users {
+		inbound.userSet[user.Name] = struct{}{}
+	}
 	return inbound, nil
 }
 
@@ -117,10 +121,6 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
-	h.userconns.Store(conn, metadata.User)
-	onClose = N.AppendClose(onClose, func(err error) {
-		h.userconns.Delete(conn)
-	})
 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -140,6 +140,14 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	metadata.Source = source
 	metadata.Destination = destination.Unwrap()
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+		// Register after auth with the real user name so DelUsers can
+		// terminate this connection; reject if the user was just deleted.
+		var registered bool
+		onClose, registered = (*Inbound)(h).registerUserConn(conn, userName, onClose)
+		if !registered {
+			conn.Close()
+			return
+		}
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {

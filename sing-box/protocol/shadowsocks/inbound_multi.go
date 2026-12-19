@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -21,7 +22,6 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -35,18 +35,23 @@ var (
 
 type MultiInbound struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.ConnectionRouterEx
-	logger   logger.ContextLogger
-	listener *listener.Listener
-	service  shadowsocks.MultiService[multiUser]
-	tracker  adapter.SSMTracker
-	users    []option.ShadowsocksUser
+	ctx       context.Context
+	router    adapter.ConnectionRouterEx
+	logger    logger.ContextLogger
+	listener  *listener.Listener
+	service   shadowsocks.MultiService[multiUser]
+	tracker   adapter.SSMTracker
+	users     []option.ShadowsocksUser
+	usersMu   sync.RWMutex
+	userSet   map[string]struct{}
+	userconns sync.Map
 }
 
+// multiUser carries the stable user identity through the auth context.
+// It must not contain a slice index: Add/DelUsers reorder h.users, so an
+// index captured at auth time can resolve to a different user later.
 type multiUser struct {
-	index int
-	name  string
+	name string
 }
 
 func newMultiInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksInboundOptions) (*MultiInbound, error) {
@@ -89,8 +94,8 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		return nil, err
 	}
 	if len(options.Users) > 0 {
-		err = service.UpdateUsersWithPasswords(common.MapIndexed(options.Users, func(index int, user option.ShadowsocksUser) multiUser {
-			return multiUser{index: index, name: user.Name}
+		err = service.UpdateUsersWithPasswords(common.Map(options.Users, func(user option.ShadowsocksUser) multiUser {
+			return multiUser{name: userIdentity(user)}
 		}), common.Map(options.Users, func(user option.ShadowsocksUser) string {
 			return user.Password
 		}))
@@ -99,6 +104,10 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		}
 	}
 	inbound.users = options.Users
+	inbound.userSet = make(map[string]struct{}, len(options.Users))
+	for _, user := range options.Users {
+		inbound.userSet[userIdentity(user)] = struct{}{}
+	}
 	inbound.service = service
 	inbound.listener = listener.New(listener.Options{
 		Context:                  ctx,
@@ -129,9 +138,23 @@ func (h *MultiInbound) SetTracker(tracker adapter.SSMTracker) {
 }
 
 func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
-	return h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) multiUser {
-		return multiUser{index: index, name: user}
+	if len(users) != len(uPSKs) {
+		return errUserCountMismatch
+	}
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
+	err := h.service.UpdateUsersWithPasswords(common.Map(users, func(user string) multiUser {
+		return multiUser{name: user}
 	}), uPSKs)
+	if err != nil {
+		return err
+	}
+	merged := make([]option.ShadowsocksUser, len(users))
+	for i, user := range users {
+		merged[i] = option.ShadowsocksUser{Name: user, Password: uPSKs[i]}
+	}
+	h.commitUsersLocked(merged)
+	return nil
 }
 
 //nolint:staticcheck
@@ -163,10 +186,14 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 	}
 	userName := user.name
 	if userName == "" {
-		userName = F.ToString(user.index)
-	} else {
-		metadata.User = userName
+		return os.ErrInvalid
 	}
+	metadata.User = userName
+	key, registered := h.registerUserConn(conn, userName)
+	if !registered {
+		return os.ErrInvalid
+	}
+	defer h.userconns.Delete(key)
 	h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
@@ -186,10 +213,14 @@ func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketCon
 	}
 	userName := user.name
 	if userName == "" {
-		userName = F.ToString(user.index)
-	} else {
-		metadata.User = userName
+		return os.ErrInvalid
 	}
+	metadata.User = userName
+	key, registered := h.registerUserConn(conn, userName)
+	if !registered {
+		return os.ErrInvalid
+	}
+	defer h.userconns.Delete(key)
 	ctx = log.ContextWithNewID(ctx)
 	h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection from ", metadata.Source)
 	h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)

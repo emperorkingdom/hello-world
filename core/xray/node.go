@@ -2,10 +2,14 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/conf"
+	"github.com/emperorkingdom/hello-world/core/xray/app/dispatcher"
+	xcommon "github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/outbound"
@@ -16,8 +20,12 @@ type DNSConfig struct {
 	Tag     string        `json:"tag"`
 }
 
+// AddNode is idempotent and rolls back on failure: both handler configs
+// are built before anything is registered, an already-registered
+// inbound/outbound with this tag is treated as present (retry after a
+// partial failure), and if the outbound step fails the inbound added by
+// this call is removed again so no half-built node leaks.
 func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	c.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
 	err := updateDNSConfig(info)
 	if err != nil {
 		return fmt.Errorf("build dns error: %s", err)
@@ -26,61 +34,113 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	if err != nil {
 		return fmt.Errorf("build inbound error: %s", err)
 	}
-	err = c.addInbound(inboundConfig)
-	if err != nil {
-		return fmt.Errorf("add inbound error: %s", err)
-	}
 	outBoundConfig, err := buildOutbound(config, tag)
 	if err != nil {
 		return fmt.Errorf("build outbound error: %s", err)
 	}
-	err = c.addOutbound(outBoundConfig)
+	addedInbound, err := c.addInbound(inboundConfig)
 	if err != nil {
+		return fmt.Errorf("add inbound error: %s", err)
+	}
+	if _, err := c.addOutbound(outBoundConfig); err != nil {
+		// Roll back: drop a possibly half-registered outbound (its
+		// AddHandler may have registered it before Start failed) and
+		// the inbound if this call created it. A pre-existing inbound
+		// is left alone.
+		_ = c.removeOutbound(tag)
+		if addedInbound {
+			_ = c.removeInbound(tag)
+		}
 		return fmt.Errorf("add outbound error: %s", err)
 	}
+	c.users.mapLock.Lock()
+	c.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
+	c.users.mapLock.Unlock()
 	return nil
 }
 
-func (c *Xray) addInbound(config *core.InboundHandlerConfig) error {
+// addInbound registers the handler. It reports whether this call added
+// it; an existing tag counts as success with added=false.
+func (c *Xray) addInbound(config *core.InboundHandlerConfig) (bool, error) {
 	rawHandler, err := core.CreateObject(c.Server, config)
 	if err != nil {
-		return err
+		return false, err
 	}
 	handler, ok := rawHandler.(inbound.Handler)
 	if !ok {
-		return fmt.Errorf("not an InboundHandler: %s", err)
+		return false, fmt.Errorf("not an InboundHandler: %T", rawHandler)
 	}
 	if err := c.ihm.AddHandler(context.Background(), handler); err != nil {
-		return err
+		if strings.Contains(err.Error(), "existing tag found") {
+			// Our freshly created handler was never registered or
+			// started; close it so it does not leak. (On Start
+			// failure the manager already unregisters and closes
+			// it, so do not close twice there.)
+			_ = handler.Close()
+			return false, nil
+		}
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
-func (c *Xray) addOutbound(config *core.OutboundHandlerConfig) error {
+// addOutbound mirrors addInbound.
+func (c *Xray) addOutbound(config *core.OutboundHandlerConfig) (bool, error) {
 	rawHandler, err := core.CreateObject(c.Server, config)
 	if err != nil {
-		return err
+		return false, err
 	}
 	handler, ok := rawHandler.(outbound.Handler)
 	if !ok {
-		return fmt.Errorf("not an InboundHandler: %s", err)
+		return false, fmt.Errorf("not an OutboundHandler: %T", rawHandler)
 	}
 	if err := c.ohm.AddHandler(context.Background(), handler); err != nil {
-		return err
+		_ = handler.Close()
+		if strings.Contains(err.Error(), "existing tag found") {
+			return false, nil
+		}
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
+// DelNode is idempotent: a missing inbound/outbound is not an error, so
+// retrying a partially completed delete cannot get stuck. Both handlers
+// are attempted and local per-node state (uidMap entries, traffic
+// counters, link managers, report threshold) is always cleaned up.
 func (c *Xray) DelNode(tag string) error {
-	err := c.removeInbound(tag)
-	if err != nil {
-		return fmt.Errorf("remove in error: %s", err)
+	if tag == "" {
+		return fmt.Errorf("del node error: empty tag")
 	}
-	err = c.removeOutbound(tag)
-	if err != nil {
-		return fmt.Errorf("remove out error: %s", err)
+	var errs []error
+	if err := c.removeInbound(tag); err != nil && !errors.Is(err, xcommon.ErrNoClue) {
+		// proxyman's inbound manager returns common.ErrNoClue when
+		// the tag is not registered.
+		errs = append(errs, fmt.Errorf("remove in error: %w", err))
 	}
-	return nil
+	if err := c.removeOutbound(tag); err != nil && !errors.Is(err, xcommon.ErrNoClue) {
+		errs = append(errs, fmt.Errorf("remove out error: %w", err))
+	}
+	c.users.mapLock.Lock()
+	prefix := tag + "|"
+	for key := range c.users.uidMap {
+		if strings.HasPrefix(key, prefix) {
+			delete(c.users.uidMap, key)
+		}
+	}
+	delete(c.nodeReportMinTrafficBytes, tag)
+	c.users.mapLock.Unlock()
+	if c.dispatcher != nil {
+		c.dispatcher.Counter.Delete(tag)
+		c.dispatcher.LinkManagers.Range(func(key, value interface{}) bool {
+			if strings.HasPrefix(key.(string), prefix) {
+				value.(*dispatcher.LinkManager).CloseAll()
+				c.dispatcher.LinkManagers.Delete(key)
+			}
+			return true
+		})
+	}
+	return errors.Join(errs...)
 }
 
 func (c *Xray) removeInbound(tag string) error {

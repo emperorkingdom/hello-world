@@ -2,7 +2,9 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/counter"
@@ -29,36 +31,67 @@ func (c *Xray) GetUserManager(tag string) (proxy.UserManager, error) {
 	return userManager, nil
 }
 
+// xray-core validators report duplicates/missing users only via error
+// strings ("User <email> already exists." / "User <email> not found.").
+func isUserAlreadyExists(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "already exists")
+}
+
+func isUserNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "not found")
+}
+
+func isHandlerNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "handler not found")
+}
+
+// DelUsers is idempotent: users (or the whole inbound) that are already
+// gone are treated as deleted, every user is attempted, and real errors
+// are aggregated instead of aborting the batch midway. Local state
+// (uidMap/counters/links) is only dropped for users actually removed,
+// so a failed delete keeps traffic attribution and can be retried.
 func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
 	userManager, err := c.GetUserManager(tag)
 	if err != nil {
-		return fmt.Errorf("get user manager error: %s", err)
+		if !isHandlerNotFound(err) {
+			return fmt.Errorf("get user manager error: %s", err)
+		}
+		// Inbound already removed: its users are gone with it, only
+		// local cleanup remains.
+		userManager = nil
 	}
-	var user string
 	c.users.mapLock.Lock()
 	defer c.users.mapLock.Unlock()
+	var errs []error
 	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
-		err = userManager.RemoveUser(context.Background(), user)
-		if err != nil {
-			return err
+		user := format.UserTag(tag, users[i].Uuid)
+		if userManager != nil {
+			if err := userManager.RemoveUser(context.Background(), user); err != nil && !isUserNotFound(err) {
+				errs = append(errs, fmt.Errorf("remove user %s: %w", user, err))
+				continue
+			}
 		}
 		delete(c.users.uidMap, user)
-		if v, ok := c.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
-		if v, ok := c.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			c.dispatcher.LinkManagers.Delete(user)
+		if c.dispatcher != nil {
+			if v, ok := c.dispatcher.Counter.Load(tag); ok {
+				tc := v.(*counter.TrafficCounter)
+				tc.Delete(user)
+			}
+			if v, ok := c.dispatcher.LinkManagers.Load(user); ok {
+				lm := v.(*dispatcher.LinkManager)
+				lm.CloseAll()
+				c.dispatcher.LinkManagers.Delete(user)
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
+	if x.dispatcher == nil {
+		return nil, nil
+	}
 	x.users.mapLock.RLock()
 	defer x.users.mapLock.RUnlock()
 	if v, ok := x.dispatcher.Counter.Load(tag); ok {
@@ -97,12 +130,12 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 	return trafficSlice, nil
 }
 
+// AddUsers is idempotent: users already present in the inbound (e.g. a
+// retry after a partial failure) are skipped instead of failing the
+// whole batch with "already exists". Every user is attempted, errors
+// are aggregated, and uidMap is only written for users that are
+// actually in the inbound, so failures leave no ghost mappings.
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
-	c.users.mapLock.Lock()
-	defer c.users.mapLock.Unlock()
-	for i := range p.Users {
-		c.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -123,15 +156,34 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
-	for _, u := range users {
+	c.users.mapLock.Lock()
+	defer c.users.mapLock.Unlock()
+	var errs []error
+	for i, u := range users {
+		if man.GetUser(context.Background(), u.Email) != nil {
+			// Already added by an earlier (partially failed) call.
+			// Refresh the uid mapping in case the same uuid now
+			// belongs to a different uid.
+			c.users.uidMap[u.Email] = p.Users[i].Id
+			added++
+			continue
+		}
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
-			return 0, err
+			errs = append(errs, fmt.Errorf("build user %s: %w", u.Email, err))
+			continue
 		}
-		err = man.AddUser(context.Background(), mUser)
-		if err != nil {
-			return 0, err
+		if err := man.AddUser(context.Background(), mUser); err != nil {
+			if isUserAlreadyExists(err) {
+				c.users.uidMap[u.Email] = p.Users[i].Id
+				added++
+				continue
+			}
+			errs = append(errs, fmt.Errorf("add user %s: %w", u.Email, err))
+			continue
 		}
+		c.users.uidMap[u.Email] = p.Users[i].Id
+		added++
 	}
-	return len(users), nil
+	return added, errors.Join(errs...)
 }

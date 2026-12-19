@@ -329,7 +329,6 @@ require (
 	github.com/volcengine/volc-sdk-golang v1.0.216 // indirect
 	github.com/vultr/govultr/v3 v3.21.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	github.com/wyx2685/sing-vmess v0.0.0-20250723121437-95d5ab59ff92 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b // indirect
 	github.com/yandex-cloud/go-genproto v0.14.0 // indirect
@@ -379,3 +378,5 @@ require (
 replace github.com/sagernet/sing-box => ./sing-box
 
 replace github.com/xtls/xray-core => github.com/wyx2685/xray-core v0.0.0-20261210053515-8b958a12d3cb
+
+replace github.com/sagernet/sing-vmess => ./sing-vmess

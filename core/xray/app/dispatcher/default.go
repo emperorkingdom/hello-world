@@ -489,10 +489,16 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, l *limiter.Limiter, protocol string) {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		errors.LogError(ctx, "no outbound in context")
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
 	ob := outbounds[len(outbounds)-1]
 
 	sessionInbound := session.InboundFromContext(ctx)
-	if sessionInbound.User != nil {
+	if sessionInbound != nil && sessionInbound.User != nil {
 		if l == nil {
 			var err error
 			l, err = limiter.GetLimiter(sessionInbound.Tag)

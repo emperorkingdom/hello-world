@@ -13,9 +13,11 @@ import (
 )
 
 func buildSSUsers(tag string, userInfo []panel.UserInfo, cypher string, serverKey string) (users []*protocol.User) {
-	users = make([]*protocol.User, len(userInfo))
+	users = make([]*protocol.User, 0, len(userInfo))
 	for i := range userInfo {
-		users[i] = buildSSUser(tag, &userInfo[i], cypher, serverKey)
+		if u := buildSSUser(tag, &userInfo[i], cypher, serverKey); u != nil {
+			users = append(users, u)
+		}
 	}
 	return users
 }
@@ -40,6 +42,15 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			keyLength = 32
 		case "2022-blake3-chacha20-poly1305":
 			keyLength = 32
+		default:
+			// Unknown SS2022 cipher: skip the user instead of
+			// building an account with an empty key.
+			return nil
+		}
+		if len(userInfo.Uuid) < keyLength {
+			// A malformed/short uuid from the panel must not
+			// panic the whole process; skip this user.
+			return nil
 		}
 		ssAccount := &shadowsocks_2022.Account{
 			Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),

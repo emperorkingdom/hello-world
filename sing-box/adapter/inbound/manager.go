@@ -88,6 +88,19 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 				break
 			}
 			if err := scope.Start(name, inbound, st); err != nil {
+				// Roll back registration so a retry can re-create the
+				// same tag instead of hitting "duplicate inbound tag"
+				// or a half-started listener.
+				m.access.Lock()
+				delete(m.inboundByTag, tag)
+				for i, it := range m.inbounds {
+					if it == inbound {
+						m.inbounds = append(m.inbounds[:i], m.inbounds[i+1:]...)
+						break
+					}
+				}
+				m.access.Unlock()
+				scope.CloseChild(inbound)
 				return err
 			}
 		}
@@ -112,7 +125,16 @@ func (m *Manager) Remove(tag string) error {
 			break
 		}
 	}
+	scope := m.scope
 	m.access.Unlock()
+	// Inbounds have no Close() in 1.14; their listener/TLS cleanups live
+	// on the child scope created by Scope.Start. Closing the child is
+	// what actually stops the listener.
+	if scope != nil {
+		if err := scope.CloseChild(inbound); err != nil {
+			return err
+		}
+	}
 	if closer, ok := inbound.(interface{ Close() error }); ok {
 		return closer.Close()
 	}

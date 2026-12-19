@@ -30,7 +30,12 @@ func updateDNSConfig(node *panel.NodeInfo) (err error) {
 			Tag: "dns_inbound",
 		}
 		for _, value := range node.RawDNS.DNSMap {
-			address := value["address"].(string)
+			// Panel-supplied JSON: address may be missing or not
+			// a string; skip such entries instead of panicking.
+			address, ok := value["address"].(string)
+			if !ok || address == "" {
+				continue
+			}
 			if strings.Contains(address, ":") && !strings.Contains(address, "/") {
 				host, port, err := net.SplitHostPort(address)
 				if err != nil {

@@ -7,6 +7,7 @@ import (
 	"github.com/emperorkingdom/hello-world/common/counter"
 	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/limiter"
+	"github.com/juju/ratelimit"
 	"go.uber.org/zap"
 )
 
@@ -15,19 +16,79 @@ var _ server.TrafficLogger = (*HookServer)(nil)
 type HookServer struct {
 	Tag                   string
 	logger                *zap.Logger
+	auth                  *V2bX
 	Counter               sync.Map
 	ReportMinTrafficBytes int64
+
+	// streams tracks live TCP streams per auth id (uuid) so
+	// DelUsers can interrupt them immediately. The hysteria
+	// server API has no per-connection kick; closing the streams
+	// plus LogTraffic returning false for a deleted user (which
+	// makes the server close the whole QUIC connection) is the
+	// closest equivalent.
+	streamsMu sync.Mutex
+	streams   map[string]map[server.HyStream]struct{}
 }
 
 func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamStats) {
+	if stats == nil {
+		return
+	}
+	h.streamsMu.Lock()
+	if h.streams == nil {
+		h.streams = make(map[string]map[server.HyStream]struct{})
+	}
+	set := h.streams[stats.AuthID]
+	if set == nil {
+		set = make(map[server.HyStream]struct{})
+		h.streams[stats.AuthID] = set
+	}
+	set[stream] = struct{}{}
+	h.streamsMu.Unlock()
 }
 
 func (h *HookServer) UntraceStream(stream server.HyStream) {
+	h.streamsMu.Lock()
+	for id, set := range h.streams {
+		if _, ok := set[stream]; ok {
+			delete(set, stream)
+			if len(set) == 0 {
+				delete(h.streams, id)
+			}
+			break
+		}
+	}
+	h.streamsMu.Unlock()
+}
+
+// closeUserStreams closes every live TCP stream of the given users.
+// UDP sessions are not traced by the server; they end when the next
+// datagram hits LogTraffic and it returns false for the deleted
+// user, which closes the whole QUIC connection.
+func (h *HookServer) closeUserStreams(uuids []string) {
+	var toClose []server.HyStream
+	h.streamsMu.Lock()
+	for _, uuid := range uuids {
+		for stream := range h.streams[uuid] {
+			toClose = append(toClose, stream)
+		}
+		delete(h.streams, uuid)
+	}
+	h.streamsMu.Unlock()
+	for _, stream := range toClose {
+		_ = stream.Close()
+	}
 }
 
 func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
-	var c interface{}
-	var exists bool
+	// A deleted user must not keep transferring on an already
+	// authenticated QUIC connection (auth is per-connection, not
+	// per-stream), and must not recreate a traffic counter that
+	// GetUserTrafficSlice would later drop as uid=0. Returning
+	// false makes the hysteria server close the whole connection.
+	if h.auth != nil && !h.auth.has(id) {
+		return false
+	}
 
 	limiterinfo, err := limiter.GetLimiter(h.Tag)
 	if err != nil {
@@ -44,9 +105,23 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		}
 	}
 
-	c, _ = h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
-	_ = exists
+	// Per-user speed limit: the hysteria server only has a
+	// server-wide BandwidthConfig and its Authenticator cannot
+	// return per-user rates, so throttle here. LogTraffic is
+	// called per chunk before the bytes are written (TCP copy
+	// loop and UDP datagram path), so waiting on the user's
+	// bucket paces the transfer the same way rate.Conn does for
+	// the sing core. The bucket is created by CheckLimit on
+	// connect/request events; both directions share it.
+	if limiterinfo.SpeedLimiter != nil {
+		if v, ok := limiterinfo.SpeedLimiter.Load(format.UserTag(h.Tag, id)); ok {
+			if bucket, ok := v.(*ratelimit.Bucket); ok && bucket != nil {
+				bucket.Wait(int64(tx + rx))
+			}
+		}
+	}
 
+	c, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
 	if tc, ok := c.(*counter.TrafficCounter); ok {
 		tc.Rx(id, int(rx))
 		tc.Tx(id, int(tx))

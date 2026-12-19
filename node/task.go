@@ -50,11 +50,17 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 }
 
 func (c *Controller) nodeInfoMonitor() (err error) {
+	// Fetch from the panel without holding mu so a slow panel does not
+	// block traffic reporting; only the state-mutation section below
+	// is serialized with reportUserTrafficTask/SpeedChecker/Close.
+	c.mu.Lock()
+	tag := c.tag
+	c.mu.Unlock()
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo()
 	if err != nil {
 		log.WithFields(log.Fields{
-			"tag": c.tag,
+			"tag": tag,
 			"err": err,
 		}).Error("Get node info failed")
 		return nil
@@ -63,7 +69,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	newU, err := c.apiClient.GetUserList()
 	if err != nil {
 		log.WithFields(log.Fields{
-			"tag": c.tag,
+			"tag": tag,
 			"err": err,
 		}).Error("Get user list failed")
 		return nil
@@ -72,9 +78,14 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	newA, err := c.apiClient.GetUserAlive()
 	if err != nil {
 		log.WithFields(log.Fields{
-			"tag": c.tag,
+			"tag": tag,
 			"err": err,
 		}).Error("Get alive list failed")
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
 		return nil
 	}
 	if newN != nil {
@@ -210,13 +221,6 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if len(added) > 0 || len(deleted) > 0 {
 		// update Limiter
 		c.limiter.UpdateUser(c.tag, added, deleted)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("limiter users failed")
-			return nil
-		}
 		// clear traffic record
 		if c.LimitConfig.EnableDynamicSpeedLimit {
 			for i := range deleted {
@@ -233,12 +237,19 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 }
 
 func (c *Controller) SpeedChecker() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.limiter == nil || c.LimitConfig.DynamicSpeedLimitConfig == nil {
+		return nil
+	}
 	for u, t := range c.traffic {
 		if t >= c.LimitConfig.DynamicSpeedLimitConfig.Traffic {
 			err := c.limiter.UpdateDynamicSpeedLimit(c.tag, u,
 				c.LimitConfig.DynamicSpeedLimitConfig.SpeedLimit,
 				time.Now().Add(time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.ExpireTime)*time.Minute))
-			log.WithField("err", err).Error("Update dynamic speed limit failed")
+			if err != nil {
+				log.WithField("err", err).Error("Update dynamic speed limit failed")
+			}
 			delete(c.traffic, u)
 		}
 	}

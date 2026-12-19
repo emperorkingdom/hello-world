@@ -31,7 +31,10 @@ func (h *HookServer) ModeList() []string {
 func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
 	l, err := limiter.GetLimiter(m.Inbound)
 	if err != nil {
-		log.Warn("get limiter for ", m.Inbound, " error: ", err)
+		// No limiter means the node was deleted (or never registered);
+		// reject instead of serving an uncounted, unlimited connection.
+		log.Warn("get limiter for ", m.Inbound, " error: ", err, ", reject connection")
+		conn.Close()
 		return conn
 	}
 	taguuid := format.UserTag(m.Inbound, m.User)
@@ -74,7 +77,10 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
 	l, err := limiter.GetLimiter(m.Inbound)
 	if err != nil {
-		log.Warn("get limiter for ", m.Inbound, " error: ", err)
+		// No limiter means the node was deleted (or never registered);
+		// reject instead of serving an uncounted, unlimited connection.
+		log.Warn("get limiter for ", m.Inbound, " error: ", err, ", reject connection")
+		conn.Close()
 		return conn
 	}
 	ip := m.Source.Addr.String()

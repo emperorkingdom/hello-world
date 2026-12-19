@@ -1,20 +1,21 @@
 package hy2
 
 import (
+	"bufio"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"os"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/apernet/hysteria/extras/v2/correctnet"
-	"github.com/apernet/hysteria/extras/v2/masq"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
 	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
@@ -143,8 +144,16 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 	case "", "plain":
 		return conn, nil
 	case "salamander":
-		return obfs.WrapPacketConnSalamander(conn, []byte(info.Hysteria2.ObfsPassword))
+		wrapped, err := obfs.WrapPacketConnSalamander(conn, []byte(info.Hysteria2.ObfsPassword))
+		if err != nil {
+			// The UDP port is already bound; release it or every
+			// retry fails with "address already in use".
+			_ = conn.Close()
+			return nil, err
+		}
+		return wrapped, nil
 	default:
+		_ = conn.Close()
 		return nil, fmt.Errorf("unsupported obfuscation type")
 	}
 }
@@ -374,20 +383,127 @@ func (n *Hysteria2node) getMasqHandler(tlsconfig *server.TLSConfig, conn net.Pac
 		if c.Masquerade.ListenHTTP != "" && c.Masquerade.ListenHTTPS == "" {
 			return nil, fmt.Errorf("masquerade.listenHTTPS having only HTTP server without HTTPS is not supported")
 		}
-		s := masq.MasqTCPServer{
-			QUICPort:  extractPortFromAddr(conn.LocalAddr().String()),
-			HTTPSPort: extractPortFromAddr(c.Masquerade.ListenHTTPS),
-			Handler:   &masqHandlerLogWrapper{H: handler, QUIC: false, Logger: n.Logger},
-			TLSConfig: &tls.Config{
-				Certificates:   tlsconfig.Certificates,
-				GetCertificate: tlsconfig.GetCertificate,
-			},
-			ForceHTTPS: c.Masquerade.ForceHTTPS,
-		}
-		go runMasqTCPServer(&s, c.Masquerade.ListenHTTP, c.Masquerade.ListenHTTPS, n.Logger)
+		// The upstream masq.MasqTCPServer exposes no way to stop it,
+		// so run equivalent http.Servers ourselves and keep the
+		// handles on the node; DelNode shuts them down instead of
+		// leaking the listen ports forever.
+		n.startMasqTCPServers(tlsconfig, conn, c, handler)
 	}
 
 	return MasqHandler, nil
+}
+
+// startMasqTCPServers binds and serves the optional TCP masquerade
+// HTTP/HTTPS listeners. A bind failure is logged but not fatal: the
+// QUIC node itself must keep serving (same availability semantics as
+// the previous fire-and-forget goroutine).
+func (n *Hysteria2node) startMasqTCPServers(tlsconfig *server.TLSConfig, conn net.PacketConn, c *serverConfig, handler http.Handler) {
+	quicPort := extractPortFromAddr(conn.LocalAddr().String())
+	httpsPort := extractPortFromAddr(c.Masquerade.ListenHTTPS)
+	tcpHandler := &masqHandlerLogWrapper{H: handler, QUIC: false, Logger: n.Logger}
+
+	serve := func(addr string, srv *http.Server, tlsConf *tls.Config) {
+		ln, err := correctnet.Listen("tcp", addr)
+		if err != nil {
+			n.Logger.Error("failed to listen masquerade TCP",
+				zap.String("listen", addr), zap.Error(err))
+			return
+		}
+		n.masqMu.Lock()
+		n.masqServers = append(n.masqServers, srv)
+		n.masqMu.Unlock()
+		go func() {
+			var err error
+			if tlsConf != nil {
+				srv.TLSConfig = tlsConf
+				err = srv.ServeTLS(ln, "", "")
+			} else {
+				err = srv.Serve(ln)
+			}
+			if err != nil && err != http.ErrServerClosed {
+				n.Logger.Error("failed to serve masquerade HTTP(S)",
+					zap.String("listen", addr), zap.Error(err))
+			}
+		}()
+	}
+
+	if c.Masquerade.ListenHTTP != "" {
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c.Masquerade.ForceHTTPS {
+				if httpsPort == 0 || httpsPort == 443 {
+					// Omit port if it's the default
+					http.Redirect(w, r, "https://"+r.Host+r.RequestURI, http.StatusMovedPermanently)
+				} else {
+					http.Redirect(w, r, fmt.Sprintf("https://%s:%d%s", r.Host, httpsPort, r.RequestURI), http.StatusMovedPermanently)
+				}
+				return
+			}
+			tcpHandler.ServeHTTP(newAltSvcHijackResponseWriter(w, quicPort), r)
+		})
+		n.Logger.Info("masquerade HTTP server up and running", zap.String("listen", c.Masquerade.ListenHTTP))
+		serve(c.Masquerade.ListenHTTP, &http.Server{Handler: httpHandler}, nil)
+	}
+	if c.Masquerade.ListenHTTPS != "" {
+		httpsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tcpHandler.ServeHTTP(newAltSvcHijackResponseWriter(w, quicPort), r)
+		})
+		n.Logger.Info("masquerade HTTPS server up and running", zap.String("listen", c.Masquerade.ListenHTTPS))
+		serve(c.Masquerade.ListenHTTPS, &http.Server{Handler: httpsHandler}, &tls.Config{
+			Certificates:   tlsconfig.Certificates,
+			GetCertificate: tlsconfig.GetCertificate,
+		})
+	}
+}
+
+// stopMasqTCPServers shuts down the TCP masquerade servers started
+// for this node, releasing their listen ports.
+func (n *Hysteria2node) stopMasqTCPServers() {
+	n.masqMu.Lock()
+	servers := n.masqServers
+	n.masqServers = nil
+	n.masqMu.Unlock()
+	for _, srv := range servers {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+		cancel()
+	}
+}
+
+// altSvcHijackResponseWriter mirrors the upstream masq package: it
+// forces the Alt-Svc header to advertise this node's QUIC port.
+type altSvcHijackResponseWriter struct {
+	Port int
+	http.ResponseWriter
+}
+
+func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
+	w.Header().Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+type altSvcHijackResponseWriterHijacker struct {
+	altSvcHijackResponseWriter
+}
+
+func (w *altSvcHijackResponseWriterHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.ResponseWriter.(http.Hijacker).Hijack()
+}
+
+func newAltSvcHijackResponseWriter(w http.ResponseWriter, port int) http.ResponseWriter {
+	if _, ok := w.(http.Hijacker); ok {
+		return &altSvcHijackResponseWriterHijacker{
+			altSvcHijackResponseWriter: altSvcHijackResponseWriter{
+				Port:           port,
+				ResponseWriter: w,
+			},
+		}
+	}
+	return &altSvcHijackResponseWriter{
+		Port:           port,
+		ResponseWriter: w,
+	}
 }
 
 func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, c *serverConfig) (*server.Config, error) {
@@ -403,16 +519,23 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	if err != nil {
 		return nil, err
 	}
+	// From here on the UDP port is bound: any failure must release
+	// it (and any masquerade TCP servers already started), or the
+	// next AddNode retry fails to bind the same port.
 	sniff, err := n.getRequestHook(c)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	Outbound, err := n.getOutboundConfig(c)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	Masq, err := n.getMasqHandler(tls, conn, c)
 	if err != nil {
+		n.stopMasqTCPServers()
+		_ = conn.Close()
 		return nil, err
 	}
 	return &server.Config{
@@ -429,26 +552,6 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		TrafficLogger:         n.TrafficLogger,
 		MasqHandler:           Masq,
 	}, nil
-}
-
-func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string, logger *zap.Logger) {
-	errChan := make(chan error, 2)
-	if httpAddr != "" {
-		go func() {
-			logger.Info("masquerade HTTP server up and running", zap.String("listen", httpAddr))
-			errChan <- s.ListenAndServeHTTP(httpAddr)
-		}()
-	}
-	if httpsAddr != "" {
-		go func() {
-			logger.Info("masquerade HTTPS server up and running", zap.String("listen", httpsAddr))
-			errChan <- s.ListenAndServeHTTPS(httpsAddr)
-		}()
-	}
-	err := <-errChan
-	if err != nil {
-		logger.Error("failed to serve masquerade HTTP(S)", zap.Error(err))
-	}
 }
 
 func extractPortFromAddr(addr string) int {

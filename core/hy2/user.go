@@ -21,12 +21,17 @@ type V2bX struct {
 }
 
 func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	v.mutex.RLock()
-	defer v.mutex.RUnlock()
-	if _, exists := v.usersMap[auth]; exists {
+	if v.has(auth) {
 		return true, auth
 	}
 	return false, ""
+}
+
+func (v *V2bX) has(uuid string) bool {
+	v.mutex.RLock()
+	defer v.mutex.RUnlock()
+	_, exists := v.usersMap[uuid]
+	return exists
 }
 
 func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
@@ -47,17 +52,31 @@ func (h *Hysteria2) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeIn
 	if !ok {
 		return errors.New("the node is not have")
 	}
-	if v, ok := n.TrafficLogger.(*HookServer).Counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		for _, user := range users {
-			c.Delete(user.Uuid)
-		}
-	}
+	// Remove from the authenticator first: new connections fail
+	// auth, and LogTraffic starts returning false for existing
+	// connections, which makes the server close them.
 	n.Auth.mutex.Lock()
 	for _, user := range users {
 		delete(n.Auth.usersMap, user.Uuid)
 	}
 	n.Auth.mutex.Unlock()
+	hook, _ := n.TrafficLogger.(*HookServer)
+	if hook != nil {
+		// Interrupt live TCP streams right away instead of
+		// waiting for their next chunk to hit LogTraffic.
+		uuids := make([]string, len(users))
+		for i, user := range users {
+			uuids[i] = user.Uuid
+		}
+		hook.closeUserStreams(uuids)
+		if v, ok := hook.Counter.Load(tag); ok {
+			if c, ok := v.(*counter.TrafficCounter); ok {
+				for _, user := range users {
+					c.Delete(user.Uuid)
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -66,20 +85,32 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 	if !ok {
 		return nil, nil
 	}
-	hook := n.TrafficLogger.(*HookServer)
+	hook, ok := n.TrafficLogger.(*HookServer)
+	if !ok || hook == nil {
+		return nil, nil
+	}
 	trafficSlice := make([]panel.UserTraffic, 0)
 	n.Auth.mutex.RLock()
 	defer n.Auth.mutex.RUnlock()
 	if v, ok := hook.Counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
+		c, ok := v.(*counter.TrafficCounter)
+		if !ok {
+			return nil, nil
+		}
 		c.Counters.Range(func(key, value interface{}) bool {
-			uuid := key.(string)
+			uuid, ok := key.(string)
+			if !ok {
+				return true
+			}
 			uid := n.Auth.usersMap[uuid]
 			if uid == 0 {
 				c.Delete(uuid)
 				return true
 			}
-			traffic := value.(*counter.TrafficStorage)
+			traffic, ok := value.(*counter.TrafficStorage)
+			if !ok {
+				return true
+			}
 			var up, down int64
 			if reset {
 				var ok bool

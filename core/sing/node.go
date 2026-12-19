@@ -3,9 +3,11 @@ package sing
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -397,30 +399,67 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 }
 
 func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	b.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
 	c, err := getInboundOptions(tag, info, config)
 	if err != nil {
 		return err
 	}
 	in := b.box.Inbound()
-	err = in.Create(
-		b.ctx,
-		b.box.Router(),
-		b.logFactory.NewLogger(F.ToString("inbound/", c.Type, "[", tag, "]")),
-		tag,
-		c.Type,
-		c.Options,
-	)
-
-	if err != nil {
-		return fmt.Errorf("add inbound error: %s", err)
+	// Idempotent retry: an inbound with this tag already exists (e.g.
+	// a previous AddNode succeeded but a later step failed). Creating
+	// again would fail with "duplicate inbound tag" and leak the
+	// freshly constructed inbound.
+	if _, found := in.Get(tag); !found {
+		err = in.Create(
+			b.ctx,
+			b.box.Router(),
+			b.logFactory.NewLogger(F.ToString("inbound/", c.Type, "[", tag, "]")),
+			tag,
+			c.Type,
+			c.Options,
+		)
+		if err != nil {
+			if !strings.Contains(err.Error(), "duplicate inbound tag") {
+				return fmt.Errorf("add inbound error: %s", err)
+			}
+		}
 	}
+	// nodeReportMinTrafficBytes is read by GetUserTrafficSlice under
+	// mapLock; write it under the same lock (concurrent plain-map
+	// read/write is a fatal runtime error), and only once the node
+	// actually exists.
+	b.users.mapLock.Lock()
+	b.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
+	b.users.mapLock.Unlock()
 	return nil
 }
 
+// DelNode is idempotent and always cleans up per-node local state:
+// uidMap entries, the traffic counter and the report threshold.
+// Without this they leaked on every node reload, and stale uidMap
+// entries could misattribute traffic if the tag was reused. A missing
+// inbound (os.ErrInvalid from the manager) is not an error, so
+// retrying a partially completed delete cannot get stuck; other
+// removal errors are reported after cleanup (the manager unregisters
+// the inbound before closing it, so a retry would see it as gone).
 func (b *Sing) DelNode(tag string) error {
+	if tag == "" {
+		return fmt.Errorf("delete inbound error: empty tag")
+	}
 	in := b.box.Inbound()
 	err := in.Remove(tag)
+	if errors.Is(err, os.ErrInvalid) {
+		err = nil
+	}
+	b.users.mapLock.Lock()
+	prefix := tag + "|"
+	for key := range b.users.uidMap {
+		if strings.HasPrefix(key, prefix) {
+			delete(b.users.uidMap, key)
+		}
+	}
+	delete(b.nodeReportMinTrafficBytes, tag)
+	b.users.mapLock.Unlock()
+	b.hookServer.counter.Delete(tag)
 	if err != nil {
 		return fmt.Errorf("delete inbound error: %s", err)
 	}
