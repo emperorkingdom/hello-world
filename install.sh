@@ -1,8 +1,8 @@
 #!/bin/bash
-# V2bX 后端管理脚本（Wei 定制版 v0.2.12.1-wei）
+# V2bX 后端管理脚本（Wei 定制版 v0.2.12.2-wei）
 # https://github.com/emperorkingdom/hello-world
 
-DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.12.1-wei/V2bX-wei-linux-amd64.tar.gz"
+DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.12.2-wei/V2bX-wei-linux-amd64.tar.gz"
 SCRIPT_URL="https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh"
 INSTALL_DIR="/usr/local/V2bX"
 CONFIG_DIR="/etc/V2bX"
@@ -183,7 +183,7 @@ do_install() {
     echo "安装完成。版本信息："
     "$BIN" version || true
     echo ""
-    echo "下一步：选 0 修改配置，改 ApiHost / ApiKey / NodeID 三项，再选 4 启动"
+    echo "下一步：选 15 按引导生成配置（填面板地址/token/节点ID/协议），再选 4 启动"
     echo "以后输 v2bx 就能打开本菜单"
 }
 
@@ -237,21 +237,174 @@ do_edit_config() {
     echo "改完选 6 重启生效"
 }
 
+# JSON 字符串转义：反斜杠、引号、控制字符
+json_escape() {
+    local s="$1" out="" c i
+    for ((i=0; i<${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            '"') out+='\"' ;;
+            '\') out+='\\' ;;
+            $'\n') out+='\n' ;;
+            $'\r') out+='\r' ;;
+            $'\t') out+='\t' ;;
+            *) out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# 交互引导生成配置：依次问面板地址/token/节点ID/协议/内核/证书模式
 do_gen_config() {
     check_root || return
     mkdir -p "$CONFIG_DIR"
+    echo "=== 生成 V2bX 配置（按提示输入，回车用默认值）==="
+    local api_host api_key node_id proto_choice node_type core_choice core cert_choice cert_mode def_core def_cert
+    while true; do
+        read -r -p "1) 面板地址 ApiHost（如 http://1.2.3.4:15000）: " api_host
+        [ -n "$api_host" ] && break
+        echo "不能为空，请重新输入"
+    done
+    while true; do
+        read -r -p "2) 面板 token ApiKey: " api_key
+        [ -n "$api_key" ] && break
+        echo "不能为空，请重新输入"
+    done
+    while true; do
+        read -r -p "3) 节点 ID NodeID（数字）: " node_id
+        case "$node_id" in
+            ''|*[!0-9]*) echo "请输入纯数字" ;;
+            *) break ;;
+        esac
+    done
+    echo "4) 节点协议 NodeType，选数字："
+    echo "   1. vless"
+    echo "   2. vmess"
+    echo "   3. trojan"
+    echo "   4. shadowsocks"
+    echo "   5. hysteria2"
+    echo "   6. tuic"
+    echo "   7. anytls"
+    while true; do
+        read -r -p "   输入数字 [1-7，默认 1 vless]: " proto_choice
+        case "${proto_choice:-1}" in
+            1) node_type="vless"; break ;;
+            2) node_type="vmess"; break ;;
+            3) node_type="trojan"; break ;;
+            4) node_type="shadowsocks"; break ;;
+            5) node_type="hysteria2"; break ;;
+            6) node_type="tuic"; break ;;
+            7) node_type="anytls"; break ;;
+            *) echo "请输入 1-7" ;;
+        esac
+    done
+    # 内核推荐：hysteria2/tuic/anytls -> sing 或 hy2；其余 xray
+    case "$node_type" in
+        hysteria2) def_core="hysteria2" ;;
+        tuic|anytls) def_core="sing" ;;
+        *) def_core="xray" ;;
+    esac
+    echo "5) 内核 Core，选数字（推荐 $def_core）："
+    echo "   1. xray"
+    echo "   2. sing"
+    echo "   3. hy2 (hysteria2)"
+    while true; do
+        read -r -p "   输入数字 [1-3，回车用推荐 $def_core]: " core_choice
+        if [ -z "$core_choice" ]; then core="$def_core"; break; fi
+        case "$core_choice" in
+            1) core="xray"; break ;;
+            2) core="sing"; break ;;
+            3) core="hysteria2"; break ;;
+            *) echo "请输入 1-3 或直接回车" ;;
+        esac
+    done
+    # hy2 不允许 CertMode none，默认 self
+    if [ "$node_type" = "hysteria2" ]; then def_cert="self"; else def_cert="none"; fi
+    echo "6) 证书模式 CertMode，选数字（默认 $def_cert）："
+    echo "   1. none（无证书，Reality/明文场景）"
+    echo "   2. self（自签证书）"
+    echo "   3. http（HTTP 自动申请）"
+    echo "   4. dns（DNS 自动申请，需再改 DNSEnv）"
+    echo "   5. file（已有证书文件）"
+    while true; do
+        read -r -p "   输入数字 [1-5，回车用默认 $def_cert]: " cert_choice
+        if [ -z "$cert_choice" ]; then cert_mode="$def_cert"; break; fi
+        case "$cert_choice" in
+            1) cert_mode="none"; break ;;
+            2) cert_mode="self"; break ;;
+            3) cert_mode="http"; break ;;
+            4) cert_mode="dns"; break ;;
+            5) cert_mode="file"; break ;;
+            *) echo "请输入 1-5 或直接回车" ;;
+        esac
+    done
+    if [ "$node_type" = "hysteria2" ] && [ "$cert_mode" = "none" ]; then
+        echo "注意：hysteria2 不允许 CertMode none，已自动改为 self"
+        cert_mode="self"
+    fi
+    # 内核声明块
+    local core_block
+    case "$core" in
+        sing) core_block='{"Type": "sing", "Log": {"Level": "info", "Timestamp": true}, "OriginalPath": "/etc/V2bX/sing_origin.json"}' ;;
+        hysteria2) core_block='{"Type": "hysteria2"}' ;;
+        *) core_block='{"Type": "xray", "Log": {"Level": "info"}}' ;;
+    esac
     if [ -f "$CONFIG_DIR/config.json" ]; then
         local bak="$CONFIG_DIR/config.json.bak-$(date +%Y%m%d%H%M%S)"
         cp "$CONFIG_DIR/config.json" "$bak"
         echo "已有配置已备份到 $bak"
     fi
-    if [ -f "$INSTALL_DIR/config.json" ]; then
-        cp "$INSTALL_DIR/config.json" "$CONFIG_DIR/config.json"
-        echo "已生成示例配置 $CONFIG_DIR/config.json，选 0 修改 ApiHost / ApiKey / NodeID"
-    else
-        write_example_config "$CONFIG_DIR/config.json"
-        echo "已生成示例配置 $CONFIG_DIR/config.json，选 0 修改 ApiHost / ApiKey / NodeID"
+    local tmp="$CONFIG_DIR/.config.json.tmp.$$"
+    cat > "$tmp" <<EOF
+{
+  "Log": {"Level": "info", "Output": ""},
+  "Cores": [
+    $core_block
+  ],
+  "Nodes": [
+    {
+      "Core": "$core",
+      "ApiHost": "$(json_escape "$api_host")",
+      "ApiKey": "$(json_escape "$api_key")",
+      "NodeID": $node_id,
+      "NodeType": "$node_type",
+      "Timeout": 30,
+      "ListenIP": "0.0.0.0",
+      "SendIP": "0.0.0.0",
+      "DeviceOnlineMinTraffic": 200,
+      "MinReportTraffic": 0,
+      "TCPFastOpen": false,
+      "SniffEnabled": true,
+      "CertConfig": {
+        "CertMode": "$cert_mode",
+        "RejectUnknownSni": false,
+        "CertDomain": "example.com",
+        "CertFile": "/etc/V2bX/fullchain.cer",
+        "KeyFile": "/etc/V2bX/cert.key",
+        "Provider": "cloudflare",
+        "DNSEnv": {"EnvName": "env1"}
+      }
+    }
+  ]
+}
+EOF
+    # 校验 JSON（有 python3 才校验，没有就靠生成逻辑本身）
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 -m json.tool "$tmp" >/dev/null 2>&1; then
+            echo "错误：生成的配置 JSON 不合法，已保留旧配置，未覆盖"
+            rm -f "$tmp"
+            return 1
+        fi
     fi
+    mv "$tmp" "$CONFIG_DIR/config.json"
+    chmod 600 "$CONFIG_DIR/config.json"
+    echo ""
+    echo "配置已生成：$CONFIG_DIR/config.json"
+    echo "  面板: $api_host  节点ID: $node_id  协议: $node_type  内核: $core  证书: $cert_mode"
+    if [ "$cert_mode" = "dns" ] || [ "$cert_mode" = "http" ] || [ "$cert_mode" = "file" ] || [ "$cert_mode" = "self" ]; then
+        echo "  提醒：证书模式 $cert_mode 需确认 CertDomain 等字段，选 0 可修改"
+    fi
+    echo "下一步：选 4 启动 V2bX，选 8 看日志确认对接成功"
 }
 
 do_bbr() {

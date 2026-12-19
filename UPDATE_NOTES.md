@@ -729,3 +729,6 @@ SendIP 调研报告迟到后补的三个泄漏口（v0.2.11 的真钉仍有缝�
 
 ## v0.2.12.1-wei（2026-12-20 00:15 CST，安装包热修复）
 - 修复：tar.gz 缺 config.json，菜单 15 生成配置报“未找到示例配置”。包根目录加入 example/config.json；install.sh 同时内嵌示例配置兜底，包内缺失也能生成。二进制与 v0.2.12 相同（版本串仍 v0.2.12-wei）。
+
+## v0.2.12.2-wei（2026-12-20，菜单 15 交互引导）
+- 菜单 15 改成交互引导生成配置：依次问面板地址 ApiHost、面板 token ApiKey、节点 ID、协议（数字选 vless/vmess/trojan/shadowsocks/hysteria2/tuic/anytls）、内核（数字选 xray/sing/hy2，默认按协议推荐：hysteria2→hy2、tuic/anytls→sing、其余 xray）、证书模式（none/self/http/dns/file，默认 none，hysteria2 默认 self 且选 none 自动改 self）。已有配置先备份，JSON 转义特殊字符，python3 校验后原子替换。二进制与 v0.2.12 相同。
