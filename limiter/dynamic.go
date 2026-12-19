@@ -1,20 +1,10 @@
 package limiter
 
-import (
-	"time"
-
-	"github.com/emperorkingdom/hello-world/api/panel"
-	"github.com/emperorkingdom/hello-world/common/format"
-)
-
-func (l *Limiter) AddDynamicSpeedLimit(tag string, userInfo *panel.UserInfo, limitNum int, expire int64) error {
-	userLimit := &UserLimitInfo{
-		DynamicSpeedLimit: limitNum,
-		ExpireTime:        time.Now().Add(time.Duration(expire) * time.Second).Unix(),
-	}
-	l.UserLimitInfo.Store(format.UserTag(tag, userInfo.Uuid), userLimit)
-	return nil
-}
+// The dynamic speed limit itself lives in Limiter.UpdateDynamicSpeedLimit
+// (limiter.go), driven by node.Controller.SpeedChecker. The former
+// AddDynamicSpeedLimit helper here had no callers and was destructive:
+// it replaced the whole UserLimitInfo, wiping UID, static SpeedLimit
+// and DeviceLimit, so it was removed rather than wired up.
 
 // determineSpeedLimit returns the minimum non-zero rate.
 // Negative values (malformed panel/config data) are treated as

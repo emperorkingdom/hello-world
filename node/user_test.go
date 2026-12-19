@@ -47,3 +47,17 @@ func TestCompareUserList(t *testing.T) {
 		t.Fatalf("identical lists: deleted=%v added=%v", deleted, added)
 	}
 }
+
+func TestMergeOnlineMaps(t *testing.T) {
+	got := mergeOnlineMaps(
+		map[int][]string{1: {"1.1.1.1", "2.2.2.2"}},
+		map[int][]string{1: {"2.2.2.2", "3.3.3.3"}, 2: {"4.4.4.4"}},
+		nil,
+	)
+	if len(got[1]) != 3 || len(got[2]) != 1 {
+		t.Fatalf("got %v", got)
+	}
+	if len(mergeOnlineMaps()) != 0 {
+		t.Fatal("empty merge not empty")
+	}
+}

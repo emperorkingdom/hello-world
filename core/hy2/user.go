@@ -8,7 +8,9 @@ import (
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/counter"
+	"github.com/emperorkingdom/hello-world/common/format"
 	vCore "github.com/emperorkingdom/hello-world/core"
+	"github.com/emperorkingdom/hello-world/limiter"
 )
 
 var _ server.Authenticator = &V2bX{}
@@ -16,15 +18,28 @@ var _ server.Authenticator = &V2bX{}
 // V2bX is the per-node authenticator: users of one node cannot
 // authenticate on another node sharing the same core.
 type V2bX struct {
+	Tag      string
 	usersMap map[string]int
 	mutex    sync.RWMutex
 }
 
 func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	if v.has(auth) {
-		return true, auth
+	if !v.has(auth) {
+		return false, ""
 	}
-	return false, ""
+	// Device limit at auth time: identity is exact here (this
+	// connection, this IP), unlike the old OverLimit flag consumed
+	// by an unrelated connection's traffic chunk.
+	if v.Tag != "" {
+		lim, err := limiter.GetLimiter(v.Tag)
+		if err != nil {
+			return false, "" // fail closed
+		}
+		if _, reject := lim.CheckLimit(format.UserTag(v.Tag, auth), extractIPFromAddr(addr), false, true); reject {
+			return false, ""
+		}
+	}
+	return true, auth
 }
 
 func (v *V2bX) has(uuid string) bool {

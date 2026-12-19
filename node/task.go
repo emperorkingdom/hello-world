@@ -5,20 +5,22 @@ import (
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	"github.com/emperorkingdom/hello-world/common/task"
+	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	"github.com/emperorkingdom/hello-world/limiter"
 	log "github.com/sirupsen/logrus"
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
-	// fetch node info task
+	// fetch node info task; normalize again here so a NodeInfo built
+	// outside GetNodeInfo cannot start a tight poll/report loop.
 	c.nodeInfoMonitorPeriodic = &task.Task{
-		Interval: node.PullInterval,
+		Interval: panel.NormalizePanelInterval(node.PullInterval),
 		Execute:  c.nodeInfoMonitor,
 	}
 	// fetch user list task
 	c.userReportPeriodic = &task.Task{
-		Interval: node.PushInterval,
+		Interval: panel.NormalizePanelInterval(node.PushInterval),
 		Execute:  c.reportUserTrafficTask,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
@@ -27,13 +29,81 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
 	c.ensureRenewCertTask(node)
-	if c.LimitConfig.EnableDynamicSpeedLimit && c.LimitConfig.DynamicSpeedLimitConfig != nil {
+	c.startDynamicSpeedLimitTask()
+}
+
+// startDynamicSpeedLimitTask starts the dynamic speed limit checker
+// when enabled in the local config. The feature is opt-in
+// (EnableDynamicSpeedLimit, default off): a user whose accumulated
+// traffic (filled by accumulateDynamicTraffic on every fresh drain
+// from the core) reaches DynamicSpeedLimitConfig.Traffic bytes gets
+// capped at DynamicSpeedLimitConfig.SpeedLimit (Mbps, same unit as
+// the static limits) for ExpireTime minutes, checked every Periodic
+// seconds. An incomplete/invalid config disables the feature with a
+// loud log instead of, say, a zero threshold limiting every user.
+func (c *Controller) startDynamicSpeedLimitTask() {
+	if !c.LimitConfig.EnableDynamicSpeedLimit || c.dynamicSpeedLimitPeriodic != nil {
+		return
+	}
+	cfg := c.LimitConfig.DynamicSpeedLimitConfig
+	interval, ok := dynamicSpeedLimitInterval(cfg)
+	if !ok {
+		log.WithFields(log.Fields{
+			"tag":    c.tag,
+			"config": cfg,
+		}).Error("Dynamic speed limit enabled but config invalid " +
+			"(need Traffic>0, SpeedLimit>0, ExpireTime>0), feature disabled")
+		return
+	}
+	if c.traffic == nil {
 		c.traffic = make(map[string]int64)
-		c.dynamicSpeedLimitPeriodic = &task.Task{
-			Interval: time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.Periodic) * time.Second,
-			Execute:  c.SpeedChecker,
-		}
-		log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
+	}
+	c.dynamicSpeedLimitPeriodic = &task.Task{
+		Interval: interval,
+		Execute:  c.SpeedChecker,
+	}
+	log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
+	_ = c.dynamicSpeedLimitPeriodic.Start(false)
+}
+
+// dynamicSpeedLimitConfigValid reports whether cfg can safely drive
+// the checker/accumulator. Traffic<=0 would limit everyone,
+// SpeedLimit<=0 would be a no-op limit, ExpireTime<=0 would expire
+// before it ever applies.
+func dynamicSpeedLimitConfigValid(cfg *conf.DynamicSpeedLimitConfig) bool {
+	return cfg != nil && cfg.Traffic > 0 && cfg.SpeedLimit > 0 && cfg.ExpireTime > 0
+}
+
+// dynamicSpeedLimitInterval validates cfg and returns the checker
+// interval: Periodic<=0 defaults to a minute, tiny values clamp to
+// 5s (the checker holds c.mu), huge values cap at a day instead of
+// overflowing time.Duration.
+func dynamicSpeedLimitInterval(cfg *conf.DynamicSpeedLimitConfig) (time.Duration, bool) {
+	if !dynamicSpeedLimitConfigValid(cfg) {
+		return 0, false
+	}
+	switch {
+	case cfg.Periodic <= 0:
+		return time.Minute, true
+	case cfg.Periodic < 5:
+		return 5 * time.Second, true
+	case cfg.Periodic > 24*60*60:
+		return 24 * time.Hour, true
+	default:
+		return time.Duration(cfg.Periodic) * time.Second, true
+	}
+}
+
+// dynamicExpireDuration converts ExpireTime (minutes) to a Duration,
+// capped at 30 days so a huge config value cannot overflow.
+func dynamicExpireDuration(minutes int) time.Duration {
+	switch {
+	case minutes <= 0:
+		return 0
+	case minutes > 30*24*60:
+		return 30 * 24 * time.Hour
+	default:
+		return time.Duration(minutes) * time.Minute
 	}
 }
 
@@ -81,16 +151,23 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			"tag": tag,
 			"err": err,
 		}).Error("Get user list failed")
+		if newN != nil {
+			// Node config change was fetched (etag committed) but
+			// not applied; force re-fetch next cycle or the change
+			// is lost forever behind a 304.
+			c.apiClient.ResetNodeEtag()
+		}
 		return nil
 	}
-	// get user alive
+	// get user alive; failure keeps previous alive data and must not
+	// block applying node/user changes fetched above.
 	newA, err := c.apiClient.GetUserAlive()
 	if err != nil {
 		log.WithFields(log.Fields{
 			"tag": tag,
 			"err": err,
-		}).Error("Get alive list failed")
-		return nil
+		}).Error("Get alive list failed, keeping previous")
+		newA = nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -103,7 +180,10 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		if newU != nil {
 			c.userList = newU
 		}
-		c.traffic = make(map[string]int64)
+		// Keep c.traffic across the reload: resetting it here threw
+		// away dynamic-limit progress, and the drain below refills
+		// only the latest chunk. Entries for users who left are
+		// pruned by SpeedChecker.
 		// Drain counted traffic before deleting the node so it can
 		// still be reported on the next push.
 		c.drainTrafficToPending()
@@ -177,16 +257,15 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			return nil
 		}
 		c.ensureRenewCertTask(newN)
-		// Check interval
-		if c.nodeInfoMonitorPeriodic.GetInterval() != newN.PullInterval &&
-			newN.PullInterval != 0 {
-			c.nodeInfoMonitorPeriodic.SetInterval(newN.PullInterval)
+		// Check interval (normalized: a panel value of 0/1s must not
+		// turn into a tight poll/report loop)
+		if pull := panel.NormalizePanelInterval(newN.PullInterval); c.nodeInfoMonitorPeriodic.GetInterval() != pull {
+			c.nodeInfoMonitorPeriodic.SetInterval(pull)
 			c.nodeInfoMonitorPeriodic.Close()
 			_ = c.nodeInfoMonitorPeriodic.Start(false)
 		}
-		if c.userReportPeriodic.GetInterval() != newN.PushInterval &&
-			newN.PushInterval != 0 {
-			c.userReportPeriodic.SetInterval(newN.PushInterval)
+		if push := panel.NormalizePanelInterval(newN.PushInterval); c.userReportPeriodic.GetInterval() != push {
+			c.userReportPeriodic.SetInterval(push)
 			c.userReportPeriodic.Close()
 			_ = c.userReportPeriodic.Start(false)
 		}
@@ -251,17 +330,33 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 func (c *Controller) SpeedChecker() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.limiter == nil || c.LimitConfig.DynamicSpeedLimitConfig == nil {
+	cfg := c.LimitConfig.DynamicSpeedLimitConfig
+	if c.closed || c.limiter == nil || !dynamicSpeedLimitConfigValid(cfg) {
 		return nil
 	}
+	// Prune accumulated entries for users who left (deleted, uuid
+	// rotated): otherwise c.traffic grows without bound over time.
+	known := make(map[string]struct{}, len(c.userList))
+	for i := range c.userList {
+		known[c.userList[i].Uuid] = struct{}{}
+	}
 	for u, t := range c.traffic {
-		if t >= c.LimitConfig.DynamicSpeedLimitConfig.Traffic {
+		if _, ok := known[u]; !ok {
+			delete(c.traffic, u)
+			continue
+		}
+		if t >= cfg.Traffic {
 			err := c.limiter.UpdateDynamicSpeedLimit(c.tag, u,
-				c.LimitConfig.DynamicSpeedLimitConfig.SpeedLimit,
-				time.Now().Add(time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.ExpireTime)*time.Minute))
+				cfg.SpeedLimit,
+				time.Now().Add(dynamicExpireDuration(cfg.ExpireTime)))
 			if err != nil {
 				log.WithField("err", err).Error("Update dynamic speed limit failed")
 			}
+			// Reset the accumulator whether or not applying worked:
+			// "not found" means the user is gone from the limiter,
+			// and keeping the entry would retry (and log) forever.
+			// Traffic used while limited re-accumulates and can
+			// re-trigger, extending the limit.
 			delete(c.traffic, u)
 		}
 	}

@@ -86,7 +86,7 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 	}
 	ip := m.Source.Addr.String()
 	taguuid := format.UserTag(m.Inbound, m.User)
-	if b, r := l.CheckLimit(taguuid, ip, false, false); r {
+	if b, r := l.CheckLimit(taguuid, ip, false, true); r {
 		conn.Close()
 		log.Error("[", m.Inbound, "] ", "Limited ", m.User, " by ip or conn")
 		return conn

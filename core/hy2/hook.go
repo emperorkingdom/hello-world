@@ -96,15 +96,6 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 
-	userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
-	if ok {
-		userlimitInfo := userLimit.(*limiter.UserLimitInfo)
-		if userlimitInfo.IsOverLimit() {
-			userlimitInfo.SetOverLimit(false)
-			return false
-		}
-	}
-
 	// Per-user speed limit: the hysteria server only has a
 	// server-wide BandwidthConfig and its Authenticator cannot
 	// return per-user rates, so throttle here. LogTraffic is

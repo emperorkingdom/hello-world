@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -19,12 +20,17 @@ import (
 // Panel is the interface for different panel's api.
 
 type Client struct {
-	client           *resty.Client
-	APIHost          string
-	APISendIP        string
-	Token            string
-	NodeType         string
-	NodeId           int
+	client    *resty.Client
+	APIHost   string
+	APISendIP string
+	Token     string
+	NodeType  string
+	NodeId    int
+	// etagMu guards nodeEtag/userEtag/responseBodyHash: the monitor
+	// goroutine reads/writes them in GetNodeInfo/GetUserList while
+	// e.g. the cert-renewal goroutine calls ResetNodeEtag. It is
+	// only held around the field accesses, never during a request.
+	etagMu           sync.Mutex
 	nodeEtag         string
 	userEtag         string
 	responseBodyHash string
@@ -52,12 +58,30 @@ func New(c *conf.ApiConfig) (*Client, error) {
 	} else {
 		client = resty.New()
 	}
-	client.SetRetryCount(3)
-	if c.Timeout > 0 {
-		client.SetTimeout(time.Duration(c.Timeout) * time.Second)
-	} else {
-		client.SetTimeout(5 * time.Second)
+	// Pull/push are periodic tasks: the next cycle is the natural
+	// retry. Previously 30s timeout x (1+3 retries) hung a pull for
+	// ~121s on a dead panel and amplified load 4x on a struggling
+	// one. Cap single-attempt timeout at 10s and retry only GETs on
+	// non-timeout transport errors (POSTs have no idempotency key).
+	timeout := c.Timeout
+	if timeout <= 0 || timeout > 10 {
+		timeout = 10
 	}
+	client.SetTimeout(time.Duration(timeout) * time.Second)
+	client.SetRetryCount(1)
+	client.AddRetryCondition(func(resp *resty.Response, err error) bool {
+		if err == nil || resp == nil || resp.Request == nil || resp.Request.Method != "GET" {
+			return false
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return false // timeout: wait for next cycle
+		}
+		return true
+	})
+	// resty's own logger prints retry warnings with the full URL,
+	// which carries the panel token; route it through redaction.
+	client.SetLogger(redactingLogger{})
 	client.OnError(func(req *resty.Request, err error) {
 		var v *resty.ResponseError
 		if errors.As(err, &v) {
@@ -106,16 +130,50 @@ func New(c *conf.ApiConfig) (*Client, error) {
 // ResetNodeEtag forces the next GetNodeInfo to re-fetch instead of
 // getting 304, used when applying a node change failed locally.
 func (c *Client) ResetNodeEtag() {
+	c.etagMu.Lock()
 	c.nodeEtag = ""
 	c.responseBodyHash = ""
+	c.etagMu.Unlock()
 }
 
 // ResetUserEtag forces the next GetUserList to re-fetch.
 func (c *Client) ResetUserEtag() {
+	c.etagMu.Lock()
 	c.userEtag = ""
+	c.etagMu.Unlock()
+}
+
+func (c *Client) getNodeEtag() string {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
+	return c.nodeEtag
+}
+
+func (c *Client) getUserEtag() string {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
+	return c.userEtag
+}
+
+func (c *Client) setUserEtag(etag string) {
+	c.etagMu.Lock()
+	c.userEtag = etag
+	c.etagMu.Unlock()
 }
 
 var tokenRe = regexp.MustCompile(`token=[^&\s]*`)
+
+type redactingLogger struct{}
+
+func (redactingLogger) Errorf(format string, v ...interface{}) {
+	logrus.Error(redactToken(fmt.Sprintf(format, v...)))
+}
+func (redactingLogger) Warnf(format string, v ...interface{}) {
+	logrus.Warn(redactToken(fmt.Sprintf(format, v...)))
+}
+func (redactingLogger) Debugf(format string, v ...interface{}) {
+	logrus.Debug(redactToken(fmt.Sprintf(format, v...)))
+}
 
 func redactToken(s string) string {
 	return tokenRe.ReplaceAllString(s, "token=***")

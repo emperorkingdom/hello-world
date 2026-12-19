@@ -51,12 +51,11 @@ func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
 	l.logger.Info("client connected", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint64("tx", tx))
 }
 
-// checkLimit applies device/speed limits and the panel domain audit
-// rules. The hysteria EventLogger cannot reject a request directly,
-// so a violation sets OverLimit and the next LogTraffic call returns
-// false, which makes the server close the connection. Domain rules
-// were previously not checked at all on the hy2 core, so panel block
-// rules were silently ineffective for hysteria2 nodes.
+// checkLimit only records online state and creates the speed bucket.
+// Actual rejection happens synchronously in Authenticate (device
+// limit) and limitOutbound (device + domain rules); the EventLogger
+// cannot reject, and the old OverLimit flag it set was consumed by
+// whichever of the user's connections sent traffic next.
 func (l *serverLogger) checkLimit(addr net.Addr, uuid string, reqAddr string) {
 	limiterinfo, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
@@ -64,17 +63,7 @@ func (l *serverLogger) checkLimit(addr net.Addr, uuid string, reqAddr string) {
 		return
 	}
 	taguuid := format.UserTag(l.Tag, uuid)
-	_, reject := limiterinfo.CheckLimit(taguuid, extractIPFromAddr(addr), addr.Network() == "tcp", true)
-	if !reject && reqAddr != "" {
-		if limiterinfo.CheckDomainRule(hostOnly(reqAddr)) {
-			l.logger.Error("access domain reject by rule",
-				zap.String("uuid", uuid), zap.String("addr", reqAddr))
-			reject = true
-		}
-	}
-	if userLimit, ok := limiterinfo.UserLimitInfo.Load(taguuid); ok {
-		userLimit.(*limiter.UserLimitInfo).SetOverLimit(reject)
-	}
+	limiterinfo.CheckLimit(taguuid, extractIPFromAddr(addr), addr.Network() == "tcp", true)
 }
 
 // hostOnly strips the port (and IPv6 brackets) from a host:port

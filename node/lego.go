@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sync"
 	"time"
 
 	"encoding/json"
@@ -66,6 +67,48 @@ func checkPath(p string) error {
 	return nil
 }
 
+// dnsEnvMu serializes DNSEnv injection: lego's provider factory only
+// reads process environment, so concurrent nodes (renewal goroutines)
+// could overwrite each other's credentials, and injected values used
+// to leak for the process lifetime (a node with empty DNSEnv silently
+// reused the previous node's credentials). Providers capture
+// credentials at construction, so snapshot+restore around construction
+// is safe (except exec provider scripts, which inherit process env at
+// Present time: put credentials in the script/wrapper there).
+var dnsEnvMu sync.Mutex
+
+func constructDNSProvider(name string, env map[string]string) (interface {
+	Present(domain, token, keyAuth string) error
+	CleanUp(domain, token, keyAuth string) error
+}, error) {
+	dnsEnvMu.Lock()
+	defer dnsEnvMu.Unlock()
+	type savedEnv struct {
+		v  string
+		ok bool
+	}
+	saved := make(map[string]savedEnv, len(env))
+	restore := func() {
+		for k, o := range saved {
+			if o.ok {
+				os.Setenv(k, o.v)
+			} else {
+				os.Unsetenv(k)
+			}
+		}
+	}
+	for k, v := range env {
+		ov, ok := os.LookupEnv(k)
+		saved[k] = savedEnv{ov, ok}
+		if err := os.Setenv(k, v); err != nil {
+			restore()
+			return nil, fmt.Errorf("set DNSEnv %s error: %s", k, err)
+		}
+	}
+	defer restore()
+	return dns.NewDNSChallengeProviderByName(name)
+}
+
 func (l *Lego) SetProvider() error {
 	switch l.config.CertMode {
 	case "http":
@@ -74,10 +117,7 @@ func (l *Lego) SetProvider() error {
 			return err
 		}
 	case "dns":
-		for k, v := range l.config.DNSEnv {
-			os.Setenv(k, v)
-		}
-		p, err := dns.NewDNSChallengeProviderByName(l.config.Provider)
+		p, err := constructDNSProvider(l.config.Provider, l.config.DNSEnv)
 		if err != nil {
 			return fmt.Errorf("create dns challenge provider error: %s", err)
 		}

@@ -31,10 +31,9 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	if config.XrayOptions == nil {
 		config.XrayOptions = conf.NewXrayOptions()
 	}
-	err := updateDNSConfig(info)
-	if err != nil {
-		return fmt.Errorf("build dns error: %s", err)
-	}
+	// Panel DNS failure must not fail the node; registerNodeDNS
+	// degrades to previous/default DNS with an error log.
+	registerNodeDNS(tag, info)
 	inboundConfig, err := buildInbound(config, info, tag)
 	if err != nil {
 		return fmt.Errorf("build inbound error: %s", err)
@@ -117,6 +116,7 @@ func (c *Xray) DelNode(tag string) error {
 	if tag == "" {
 		return fmt.Errorf("del node error: empty tag")
 	}
+	unregisterNodeDNS(tag)
 	var errs []error
 	if err := c.removeInbound(tag); err != nil && !errors.Is(err, xcommon.ErrNoClue) {
 		// proxyman's inbound manager returns common.ErrNoClue when

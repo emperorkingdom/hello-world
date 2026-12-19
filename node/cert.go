@@ -76,7 +76,15 @@ func (c *Controller) requestCert() error {
 		return fmt.Errorf("the CertConfig is not vail")
 	}
 	switch c.CertConfig.CertMode {
-	case "none", "":
+	case "":
+		// requestCert is only called for Security==Tls nodes, so
+		// this means a TLS node with no CertConfig at all: it will
+		// serve PLAINTEXT. Almost certainly a forgotten config.
+		log.WithField("tag", c.tag).Error("CertConfig not set for TLS node: serving PLAINTEXT (set CertMode file/dns/http/self, or explicit none + AllowPlaintext if behind CDN)")
+	case "none":
+		if !c.CertConfig.AllowPlaintext {
+			log.WithField("tag", c.tag).Warn("CertMode none on TLS node: serving plaintext (CDN/reverse-proxy termination? set AllowPlaintext to silence)")
+		}
 	case "file":
 		if c.CertConfig.CertFile == "" || c.CertConfig.KeyFile == "" {
 			return fmt.Errorf("cert file path or key file path not exist")

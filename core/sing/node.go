@@ -416,6 +416,12 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 }
 
 func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	if len(info.RawDNS.DNSJson) != 0 || len(info.RawDNS.DNSMap) != 0 {
+		// sing DNS is fixed at box creation; panel DNS routes
+		// cannot be applied per node. Warn instead of silently
+		// dropping them (use Sing OriginalPath static config).
+		b.logFactory.NewLogger("v2bx").Warn("panel DNS routes ignored on sing core for node ", tag)
+	}
 	c, err := getInboundOptions(tag, info, config)
 	if err != nil {
 		return err

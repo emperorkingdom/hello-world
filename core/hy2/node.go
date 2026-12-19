@@ -38,6 +38,9 @@ func (n *Hysteria2node) close() error {
 }
 
 func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	if len(info.RawDNS.DNSJson) != 0 || len(info.RawDNS.DNSMap) != 0 {
+		h.Logger.Warn("panel DNS routes ignored on hysteria2 core", zap.String("tag", tag))
+	}
 	var c serverConfig
 	v := viper.New()
 	if len(config.Hysteria2ConfigPath) != 0 {
@@ -49,7 +52,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			return fmt.Errorf("failed to parse server config: %w", err)
 		}
 	}
-	auth := &V2bX{usersMap: make(map[string]int)}
+	auth := &V2bX{Tag: tag, usersMap: make(map[string]int)}
 	n := &Hysteria2node{
 		Tag:    tag,
 		Logger: h.Logger,

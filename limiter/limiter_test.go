@@ -61,3 +61,67 @@ func TestDetermineSpeedLimitNegative(t *testing.T) {
 		t.Fatalf("got %d, want 0", got)
 	}
 }
+
+// UDP sessions count toward device limit and online stats when
+// countOnline is true (sing packet / xray SS UDP previously bypassed).
+func TestCheckLimitUDPCountsDevice(t *testing.T) {
+	Init()
+	users := []panel.UserInfo{{Id: 1, Uuid: "u1", DeviceLimit: 1}}
+	l := AddLimiter("tag", &conf.LimitConfig{}, users, map[int]int{})
+	taguuid := format.UserTag("tag", "u1")
+	if _, reject := l.CheckLimit(taguuid, "1.1.1.1", false, true); reject {
+		t.Fatal("first UDP device rejected")
+	}
+	if _, reject := l.CheckLimit(taguuid, "2.2.2.2", false, true); !reject {
+		t.Fatal("second UDP device accepted over limit")
+	}
+	if _, reject := l.CheckLimit(taguuid, "1.1.1.1", false, true); reject {
+		t.Fatal("same UDP device rejected")
+	}
+	online, err := l.GetOnlineDevice()
+	if err != nil || len(*online) != 1 || (*online)[0].IP != "1.1.1.1" {
+		t.Fatalf("online=%v err=%v", online, err)
+	}
+	// Empty IP must not count as a device.
+	if _, reject := l.CheckLimit(taguuid, "", false, true); reject {
+		t.Fatal("empty IP rejected")
+	}
+}
+
+// UpdateDynamicSpeedLimit must preserve the user's static limit,
+// device limit and UID (the removed AddDynamicSpeedLimit helper
+// wiped all three), and reject unknown users.
+func TestUpdateDynamicSpeedLimitPreservesUser(t *testing.T) {
+	Init()
+	users := []panel.UserInfo{{Id: 7, Uuid: "u1", SpeedLimit: 8, DeviceLimit: 2}}
+	l := AddLimiter("tag", &conf.LimitConfig{}, users, map[int]int{})
+	defer DeleteLimiter("tag")
+
+	if err := l.UpdateDynamicSpeedLimit("tag", "nobody", 1, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("unknown user accepted")
+	}
+	if err := l.UpdateDynamicSpeedLimit("tag", "u1", 1, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := l.UserLimitInfo.Load(format.UserTag("tag", "u1"))
+	info := v.(*UserLimitInfo)
+	info.mu.Lock()
+	uid, static, device, dynamic := info.UID, info.SpeedLimit, info.DeviceLimit, info.DynamicSpeedLimit
+	info.mu.Unlock()
+	if uid != 7 || static != 8 || device != 2 || dynamic != 1 {
+		t.Fatalf("uid=%d static=%d device=%d dynamic=%d", uid, static, device, dynamic)
+	}
+	// Effective rate is the dynamic 1 Mbps, not the static 8.
+	b, reject := l.CheckLimit(format.UserTag("tag", "u1"), "1.2.3.4", true, false)
+	if reject || b == nil || int64(b.Rate()) != 1000000/8 {
+		t.Fatalf("bucket=%v reject=%v", b, reject)
+	}
+	// Negative limit clamps to 0 (no dynamic limit), static applies.
+	if err := l.UpdateDynamicSpeedLimit("tag", "u1", -3, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = l.CheckLimit(format.UserTag("tag", "u1"), "1.2.3.4", true, false)
+	if b == nil || int64(b.Rate()) != 8*1000000/8 {
+		t.Fatalf("after negative dynamic limit bucket=%v", b)
+	}
+}

@@ -19,6 +19,20 @@ func (t *Task) GetInterval() time.Duration {
 	return t.Interval
 }
 
+// effectiveInterval floors the wait between executions: a zero or
+// sub-second interval (bad panel/config value that slipped past the
+// caller's own clamping) must not spin Execute in a tight loop.
+func effectiveInterval(d time.Duration) time.Duration {
+	switch {
+	case d <= 0:
+		return time.Minute
+	case d < time.Second:
+		return time.Second
+	default:
+		return d
+	}
+}
+
 func (t *Task) SetInterval(d time.Duration) {
 	t.access.Lock()
 	t.Interval = d
@@ -47,10 +61,7 @@ func (t *Task) Start(first bool) error {
 			}
 		}
 		for {
-			interval := t.GetInterval()
-			if interval <= 0 {
-				interval = time.Minute
-			}
+			interval := effectiveInterval(t.GetInterval())
 			select {
 			case <-time.After(interval):
 			case <-stop:

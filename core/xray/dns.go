@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"encoding/json"
 
@@ -14,81 +16,152 @@ import (
 	coreConf "github.com/xtls/xray-core/infra/conf"
 )
 
-func updateDNSConfig(node *panel.NodeInfo) (err error) {
-	dnsPath := os.Getenv("XRAY_DNS_PATH")
-	if dnsPath == "" && (len(node.RawDNS.DNSJson) != 0 || len(node.RawDNS.DNSMap) != 0) {
-		// Panel sent DNS routes but no DnsConfigPath is configured:
-		// degrade to default DNS instead of failing the whole node.
-		log.Warn("panel DNS routes ignored: XrayConfig.DnsConfigPath not set")
-		return nil
+// Panel DNS is applied by writing the shared DnsConfigPath file and
+// letting the config watcher reload the core. All xray nodes share
+// that one file, so contributions are kept in a per-tag registry and
+// merged deterministically before writing: previously each AddNode
+// overwrote the file with only its own DNS, so two nodes with
+// different panel DNS flipped the file back and forth and the watcher
+// restarted everything every few seconds forever. Bad panel DNS now
+// degrades to default DNS with an error log instead of failing the
+// whole node.
+var (
+	dnsMu       sync.Mutex
+	dnsRegistry = map[string]panel.RawDNS{}
+)
+
+func registerNodeDNS(tag string, node *panel.NodeInfo) {
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	if len(node.RawDNS.DNSJson) == 0 && len(node.RawDNS.DNSMap) == 0 {
+		delete(dnsRegistry, tag)
+	} else {
+		dnsRegistry[tag] = node.RawDNS
 	}
-	if len(node.RawDNS.DNSJson) != 0 {
+	writeMergedDNSLocked()
+}
+
+func unregisterNodeDNS(tag string) {
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	if _, ok := dnsRegistry[tag]; !ok {
+		return
+	}
+	delete(dnsRegistry, tag)
+	writeMergedDNSLocked()
+}
+
+func writeMergedDNSLocked() {
+	if len(dnsRegistry) == 0 {
+		return // leave existing file; removing panel DNS needs manual cleanup
+	}
+	dnsPath := os.Getenv("XRAY_DNS_PATH")
+	if dnsPath == "" {
+		log.Warn("panel DNS routes ignored: XrayConfig.DnsConfigPath not set")
+		return
+	}
+	tags := make([]string, 0, len(dnsRegistry))
+	for tag := range dnsRegistry {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+
+	// DNSJson (full config) from the first tag wins; warn on conflict.
+	var jsonTags []string
+	for _, tag := range tags {
+		if len(dnsRegistry[tag].DNSJson) != 0 {
+			jsonTags = append(jsonTags, tag)
+		}
+	}
+	if len(jsonTags) > 0 {
+		if len(jsonTags) > 1 {
+			log.Warnf("multiple nodes supply panel DNS JSON %v, using %s", jsonTags, jsonTags[0])
+		}
 		var prettyJSON bytes.Buffer
-		if err := json.Indent(&prettyJSON, node.RawDNS.DNSJson, "", " "); err != nil {
-			return err
+		if err := json.Indent(&prettyJSON, dnsRegistry[jsonTags[0]].DNSJson, "", " "); err != nil {
+			log.WithField("err", err).Error("bad panel DNS JSON, keeping default DNS")
+			return
 		}
-		err = saveDnsConfig(prettyJSON.Bytes(), dnsPath)
-	} else if len(node.RawDNS.DNSMap) != 0 {
-		dnsConfig := DNSConfig{
-			Servers: []interface{}{
-				"1.1.1.1",
-				"localhost"},
-			Tag: "dns_inbound",
+		if err := saveDnsConfig(prettyJSON.Bytes(), dnsPath); err != nil {
+			log.WithField("err", err).Error("save panel DNS failed, keeping previous DNS")
 		}
-		for _, value := range node.RawDNS.DNSMap {
-			// Panel-supplied JSON: address may be missing or not
-			// a string; skip such entries instead of panicking.
+		return
+	}
+
+	dnsConfig := DNSConfig{
+		Servers: []interface{}{"1.1.1.1", "localhost"},
+		Tag:     "dns_inbound",
+	}
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		keys := make([]string, 0, len(dnsRegistry[tag].DNSMap))
+		for k := range dnsRegistry[tag].DNSMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			value := dnsRegistry[tag].DNSMap[k]
 			address, ok := value["address"].(string)
 			if !ok || address == "" {
 				continue
 			}
+			entry := map[string]interface{}{}
+			for ek, ev := range value {
+				entry[ek] = ev
+			}
 			if strings.Contains(address, ":") && !strings.Contains(address, "/") {
 				host, port, err := net.SplitHostPort(address)
 				if err != nil {
-					return err
+					log.WithField("err", err).Error("bad panel DNS address, skipping entry")
+					continue
 				}
 				var uint16Port uint16
-				if port, err := strconv.ParseUint(port, 10, 16); err == nil {
-					uint16Port = uint16(port)
+				if p, err := strconv.ParseUint(port, 10, 16); err == nil {
+					uint16Port = uint16(p)
 				}
-				value["address"] = host
-				value["port"] = uint16Port
+				entry["address"] = host
+				entry["port"] = uint16Port
 			}
-			dnsConfig.Servers = append(dnsConfig.Servers, value)
-
+			raw, _ := json.Marshal(entry)
+			if seen[string(raw)] {
+				continue
+			}
+			seen[string(raw)] = true
+			dnsConfig.Servers = append(dnsConfig.Servers, entry)
 		}
-		dnsConfigJSON, err := json.MarshalIndent(dnsConfig, "", "  ")
-		if err != nil {
-			log.WithField("err", err).Error("Error marshaling dnsConfig to JSON")
-			return err
-		}
-		err = saveDnsConfig(dnsConfigJSON, dnsPath)
 	}
-	return err
+	dnsConfigJSON, err := json.MarshalIndent(dnsConfig, "", "  ")
+	if err != nil {
+		log.WithField("err", err).Error("marshal panel DNS failed, keeping previous DNS")
+		return
+	}
+	if err := saveDnsConfig(dnsConfigJSON, dnsPath); err != nil {
+		log.WithField("err", err).Error("save panel DNS failed, keeping previous DNS")
+	}
 }
 
-func saveDnsConfig(dns []byte, dnsPath string) (err error) {
+func saveDnsConfig(dns []byte, dnsPath string) error {
 	currentData, err := os.ReadFile(dnsPath)
 	if err != nil {
-		log.WithField("err", err).Error("Failed to read XRAY_DNS_PATH")
-		return err
-	}
-	if !bytes.Equal(currentData, dns) {
-		coreDnsConfig := &coreConf.DNSConfig{}
-		if err = json.Unmarshal(dns, coreDnsConfig); err != nil {
-			log.WithField("err", err).Error("Failed to unmarshal DNS config")
-		}
-		_, err := coreDnsConfig.Build()
-		if err != nil {
-			log.WithField("err", err).Error("Failed to understand DNS config, Please check: https://xtls.github.io/config/dns.html for help")
+		if !os.IsNotExist(err) {
 			return err
 		}
-		if err = os.Truncate(dnsPath, 0); err != nil {
-			log.WithField("err", err).Error("Failed to clear XRAY DNS PATH file")
-		}
-		if err = os.WriteFile(dnsPath, dns, 0644); err != nil {
-			log.WithField("err", err).Error("Failed to write DNS to XRAY DNS PATH file")
-		}
+		currentData = nil
 	}
-	return err
+	if bytes.Equal(currentData, dns) {
+		return nil // unchanged: no watcher reload
+	}
+	coreDnsConfig := &coreConf.DNSConfig{}
+	if err := json.Unmarshal(dns, coreDnsConfig); err != nil {
+		return err
+	}
+	if _, err := coreDnsConfig.Build(); err != nil {
+		return err
+	}
+	// Atomic write so the watcher never reads a truncated file.
+	tmp := dnsPath + ".tmp"
+	if err := os.WriteFile(tmp, dns, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dnsPath)
 }

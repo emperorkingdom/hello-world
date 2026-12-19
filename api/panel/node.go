@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"encoding/json"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // Security type
@@ -153,7 +155,7 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	const path = "/api/v1/server/UniProxy/config"
 	r, err := c.client.
 		R().
-		SetHeader("If-None-Match", c.nodeEtag).
+		SetHeader("If-None-Match", c.getNodeEtag()).
 		ForceContentType("application/json").
 		Get(path)
 
@@ -168,7 +170,10 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	}
 	hash := sha256.Sum256(r.Body())
 	newBodyHash := hex.EncodeToString(hash[:])
-	if c.responseBodyHash == newBodyHash {
+	c.etagMu.Lock()
+	sameBody := c.responseBodyHash == newBodyHash
+	c.etagMu.Unlock()
+	if sameBody {
 		return nil, nil
 	}
 	// Do not commit etag/hash yet: if parsing below fails, the next
@@ -311,6 +316,8 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 				dns := []byte(strings.Join(matchs[1:], ""))
 				node.RawDNS.DNSJson = dns
 			}
+		default:
+			log.Warnf("panel route action %q not supported, ignored", cm.Routes[i].Action)
 		}
 	}
 
@@ -319,12 +326,8 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
 		node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
 	}
-	if node.PushInterval <= 0 {
-		node.PushInterval = time.Minute
-	}
-	if node.PullInterval <= 0 {
-		node.PullInterval = time.Minute
-	}
+	node.PushInterval = NormalizePanelInterval(node.PushInterval)
+	node.PullInterval = NormalizePanelInterval(node.PullInterval)
 
 	node.Common = cm
 	// clear
@@ -332,32 +335,75 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	cm.BaseConfig = nil
 
 	// Parse succeeded: now it is safe to remember etag/hash.
+	c.etagMu.Lock()
 	c.responseBodyHash = newBodyHash
 	c.nodeEtag = newEtag
+	c.etagMu.Unlock()
 	return node, nil
 }
 
+// Panel pull/push interval bounds. A zero or tiny interval from the
+// panel (misconfiguration or a hostile/buggy panel) would hammer the
+// panel and burn CPU in a tight poll/report loop, so anything below
+// MinPanelInterval is clamped up; missing/invalid values fall back to
+// the historical default of one minute. The upper bound keeps a huge
+// value from overflowing time.Duration or effectively disabling
+// user sync / traffic reporting forever.
+const (
+	MinPanelInterval     = 5 * time.Second
+	DefaultPanelInterval = time.Minute
+	MaxPanelInterval     = 24 * time.Hour
+)
+
+// NormalizePanelInterval clamps a panel-supplied pull/push interval
+// into [MinPanelInterval, MaxPanelInterval], mapping non-positive
+// values to DefaultPanelInterval.
+func NormalizePanelInterval(d time.Duration) time.Duration {
+	switch {
+	case d <= 0:
+		return DefaultPanelInterval
+	case d < MinPanelInterval:
+		return MinPanelInterval
+	case d > MaxPanelInterval:
+		return MaxPanelInterval
+	default:
+		return d
+	}
+}
+
+// intervalToTime converts a panel interval value (seconds, as a JSON
+// number or string) to a Duration. Invalid, negative, NaN or
+// non-numeric values return 0 (NormalizePanelInterval then applies
+// the default); huge values are capped instead of overflowing.
 func intervalToTime(i interface{}) time.Duration {
+	var seconds float64
 	switch v := i.(type) {
 	case nil:
 		return 0
-	case int:
-		return time.Duration(v) * time.Second
-	case int64:
-		return time.Duration(v) * time.Second
-	case float64:
-		return time.Duration(v) * time.Second
 	case string:
-		n, _ := strconv.Atoi(v)
-		return time.Duration(n) * time.Second
+		n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0
+		}
+		seconds = n
 	default:
 		rv := reflect.ValueOf(i)
 		switch rv.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			return time.Duration(rv.Int()) * time.Second
+			seconds = float64(rv.Int())
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			seconds = float64(rv.Uint())
 		case reflect.Float32, reflect.Float64:
-			return time.Duration(rv.Float()) * time.Second
+			seconds = rv.Float()
+		default:
+			return 0
 		}
+	}
+	if seconds != seconds || seconds <= 0 { // NaN or non-positive
 		return 0
 	}
+	if seconds > MaxPanelInterval.Seconds() { // also catches +Inf
+		return MaxPanelInterval
+	}
+	return time.Duration(seconds * float64(time.Second))
 }

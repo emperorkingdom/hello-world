@@ -74,7 +74,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 
 	n.ApiConfig = ApiConfig{
 		APIHost: "http://127.0.0.1",
-		Timeout: 30,
+		Timeout: 10,
 	}
 	if len(rn.ApiRaw) > 0 {
 		err = json.Unmarshal(rn.ApiRaw, &n.ApiConfig)

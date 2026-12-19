@@ -285,3 +285,66 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   同步，2 测试用户实连 2MB 下载全通，日志无 error/panic；
   v0.2.2 备份 /usr/local/V2bX/V2bX.bak-v0.2.2-wei-20261219180320）。
   测试节点 116（测试5-0用户SS，隐藏）保留。
+
+### v0.2.4-wei（2026-12-19 晚，已知未修清单清仓）
+
+- **UDP 设备限制/在线统计绕过**：sing packet 与 xray SS UDP 此前传
+  countOnline=false，UDP-only 用户不占设备数、不进在线上报，连带
+  削弱跨节点 alive。三处调用点翻转；limiter 参数 noSSUDP 改名
+  countOnline，空 IP 不计数，首 IP 被拒改 CompareAndDelete 防误删。
+- **hy2 OverLimit 误杀**：删掉 per-user 单 bit 标志（同用户合法设备
+  会被违规设备的标志误杀整条 QUIC 连接）。设备限制前移到
+  Authenticate（身份精确），逐请求设备+域名规则走新增
+  limitOutbound 同步拒绝单流。含单测（跨用户不误杀、域名规则）。
+- **CertMode none 明文降级**：默认值改 ""（未配置）与显式 "none"
+  区分；TLS 节点未配 CertConfig 打 Error、显式 none 打 Warn，
+  新增 CertConfig.AllowPlaintext 消音（CDN 回源场景）。不拒绝启动。
+- **lego DNSEnv 全局注入**：包级互斥 + 快照恢复包住 provider 构造，
+  凭据不再泄漏/串扰（exec provider 脚本需自带凭据，见代码注释）。
+  依赖"泄漏复用"的配置（节点没配 DNSEnv 靠别的节点）会失效。
+- **面板 DNS 路由**：sing/hy2 收到面板 DNS 打 Warn 不再静默丢弃；
+  未知 route action 打 Warn；xray 改 per-tag 注册表合并写文件
+  （多节点 DNS 不同不再每 5 秒全量重载循环）、坏 DNS 降级默认
+  不再拖死节点、原子写文件。sing/hy2 真支持面板 DNS 未做
+  （sing DNS 固化于 box 创建，需静态 OriginalPath）。
+- **面板断连在线丢失**：新增 pendingOnline 与流量对称，断连期
+  在线 IP 并集补报（恢复首周期可能高估一周期）；GetUserAlive
+  失败返回 error 打日志但不阻断 node/user 应用，启动时降级。
+- **pull 挂死 121 秒**：30s×4 次尝试改单次上限 10s、仅 GET 非
+  超时错误重试一次（POST 永不重试，防流量双计）；resty 日志与
+  checkResponse 错误脱敏 token（此前明文进日志）。
+- 附带：GetUserList 失败时 ResetNodeEtag（节点变更不再永久丢失
+  在 304 后）；Start 时 node 为 nil 守卫。
+- 验证：构建+vet 干净；limiter/hy2/api-panel/node 新单测+race 过；
+  143 独立实例（节点 101-107）hy2/SS 实连下载通，hy2 设备限制
+  实测第二 IP 认证被拒、第一 IP 不受影响，日志无 panic。
+  生产已换 v0.2.4-wei（19:03 CST，2750 用户，实连 2MB 通，v0.2.3 备份在 143）；V2bX-test 未动。GitHub 推送审批超时未执行，Release 待建，一键链接暂 404。
+
+### v0.2.5-wei（2026-12-19 晚，候选清单攻坚）
+
+- **动态限速接通**（原死功能）：任务真正 Start、`c.traffic` 在新鲜 drain
+  时填充（pending 重试不重复计数）；配置校验（阈值/限速/过期任一 ≤0
+  禁用并打 Error，Periodic 钳 5s-1天）；reload 不再重置累积；删危险
+  死函数 AddDynamicSpeedLimit（会抹掉用户静态限速/设备限制）。
+  默认关，生产配置未开；测试实例实测阈值 1MB 限 1Mbps 精确生效。
+- **Close 与在途 report 竞态**：reportMu 单飞 + reportWG，Close 等在途
+  上报完成（含失败 merge 回 pending）再 drain/final report/DelNode，
+  流量不再静默丢失；Close 幂等。代价 Close 最坏多等约 10s。
+- **GetUserList 连接复用**：流式解码后排空尾巴再 Close，连接回空闲池
+  （此前每轮 pull 新建 TCP+TLS）；≥400 错误摘要不再丢失。
+- **pull/push 间隔下限**：NormalizePanelInterval（≤0→60s、<5s→5s、
+  >24h→24h），interval 解析防溢出回绕；common/task 兜底 1s。
+- 附带：etag/hash 数据竞态加锁；GetUserList JSON 改顶层结构解析
+  （防误匹配嵌套 "users"）；Controller.Start 失败泄漏 limiter 补删；
+  assembleURL 把 http:// 压成 http:/ 修复；lego 真 ACME 测试加门控。
+- **sing/hy2 面板 DNS 真支持评估：本轮不做**。sing 无运行时换规则 API，
+  真支持需给 fork 加 DNS 热替换（敏感区）或全量 reload（断连+面板
+  不可达进程退出），且面板 DNS 是 xray 格式需语义翻译；hy2 原理可行
+  但需先确认面板实际下发内容。当前 Warn 丢弃保留，不静默。
+- 验证：vet 干净，node/api-panel/limiter/common-task 单测+race 过；
+  143 独立实例七节点（101-107）实连下载全通、5 用户并发上报正常、
+  动态限速实测生效、日志无 panic。生产已换 v0.2.5-wei（19:54 CST，
+  2750 用户，实连 2MB 通，v0.2.4 备份在 143）；V2bX-test 未动。
+  GitHub 推送审批再次超时（v0.2.4+v0.2.5 代码均未推），Release 待建，
+  一键链接暂 404。包 SHA256
+  724c8ce3e47406df37bcc546c4478adf00c13ec4afc01fc86a73e3602a706127。

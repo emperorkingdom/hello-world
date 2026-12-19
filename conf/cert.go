@@ -11,12 +11,17 @@ type CertConfig struct {
 	Provider         string            `json:"Provider"` // alidns, cloudflare, gandi, godaddy....
 	Email            string            `json:"Email"`
 	DNSEnv           map[string]string `json:"DNSEnv"`
+	// AllowPlaintext silences the CertMode none warning for nodes
+	// intentionally behind a CDN/reverse proxy doing TLS termination.
+	AllowPlaintext bool `json:"AllowPlaintext"`
 }
 
 func NewCertConfig() *CertConfig {
-	return &CertConfig{
-		CertMode: "none",
-	}
+	// Default is "" (unconfigured), distinct from explicit "none"
+	// (intentional plaintext), so a forgotten CertConfig on a TLS
+	// node can be warned about loudly instead of silently serving
+	// plaintext. All consumers treat "" and "none" alike.
+	return &CertConfig{}
 }
 
 // ExpandPath expands the {domain} / {email} placeholders allowed in

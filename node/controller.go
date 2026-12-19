@@ -15,21 +15,46 @@ import (
 type Controller struct {
 	server    vCore.Core
 	apiClient *panel.Client
-	// mu serializes the periodic tasks (nodeInfoMonitor,
-	// reportUserTrafficTask, SpeedChecker) and Close, which otherwise
-	// concurrently read/write tag, limiter, userList, info, traffic
-	// and pendingTraffic. Helpers such as drainTrafficToPending
-	// assume mu is held. Lock ordering: mu -> core/limiter/task
-	// internal locks; nothing holding those calls back into the
-	// controller, so this cannot deadlock.
-	mu      sync.Mutex
-	closed  bool
-	tag     string
-	limiter *limiter.Limiter
-	traffic map[string]int64
+	// mu serializes the state-mutation sections of the periodic
+	// tasks (nodeInfoMonitor, reportUserTrafficTask, SpeedChecker)
+	// and Close, which otherwise concurrently read/write tag,
+	// limiter, userList, info, traffic and pendingTraffic; panel
+	// network calls happen outside mu. Helpers such as
+	// drainTrafficToPending assume mu is held. Lock ordering:
+	// reportMu -> mu -> core/limiter/task internal locks; nothing
+	// holding those calls back into the controller, so this cannot
+	// deadlock. Close never holds mu or reportMu while waiting on
+	// reportWG.
+	mu     sync.Mutex
+	closed bool
+	// closeDone is closed when the first Close() finishes; a second
+	// (or concurrent) Close waits on it and returns nil instead of
+	// deleting the node / reporting traffic twice.
+	closeDone chan struct{}
+	// reportMu is the single-flight lock for reportUserTrafficTask:
+	// an interval change restarts the periodic task while the old
+	// execution may still be in its (lock-free) network phase, and
+	// two overlapping reports would drain/report concurrently.
+	reportMu sync.Mutex
+	// reportWG counts report executions in flight. Close sets
+	// closed under mu, then waits on reportWG WITHOUT holding mu
+	// (a failing in-flight report needs mu to merge its snapshot
+	// back into pendingTraffic) before doing the final drain and
+	// report, so that traffic is neither lost nor reported after
+	// the node is deleted. Add(1) happens under mu after the
+	// closed check, so no Add can race Close's Wait.
+	reportWG sync.WaitGroup
+	tag      string
+	limiter  *limiter.Limiter
+	traffic  map[string]int64
 	// pendingTraffic holds drained traffic whose report to the panel
 	// failed; it is merged into the next report instead of being lost.
-	pendingTraffic            []panel.UserTraffic
+	pendingTraffic []panel.UserTraffic
+	// pendingOnline holds online-user IPs whose report failed
+	// (panel unreachable); merged into the next report so online
+	// counts do not vanish during an outage. GetOnlineDevice drains
+	// destructively, so without this the snapshot was lost.
+	pendingOnline             map[int][]string
 	userList                  []panel.UserInfo
 	aliveMap                  map[int]int
 	info                      *panel.NodeInfo
@@ -59,6 +84,9 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("get node info error: %s", err)
 	}
+	if node == nil {
+		return fmt.Errorf("get node info error: empty response (304 on first fetch?)")
+	}
 	// Update user
 	c.userList, err = c.apiClient.GetUserList()
 	if err != nil {
@@ -69,7 +97,11 @@ func (c *Controller) Start() error {
 	// the monitor instead of the node staying down until restart.
 	c.aliveMap, err = c.apiClient.GetUserAlive()
 	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+		// Alive list only feeds device-limit accounting; starting
+		// without it beats not starting at all.
+		log.WithField("err", err).Error("get user alive list failed, starting without it")
+		c.aliveMap = nil
+		err = nil
 	}
 	if len(c.Options.Name) == 0 {
 		c.tag = c.buildNodeTag(node)
@@ -81,12 +113,18 @@ func (c *Controller) Start() error {
 	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
+		limiter.DeleteLimiter(c.tag)
 		return fmt.Errorf("update rule error: %s", err)
 	}
 	c.limiter = l
 	if node.Security == panel.Tls {
 		err = c.requestCert()
 		if err != nil {
+			// Do not leak the registered limiter: a failed Start
+			// is not followed by Close (the controller is never
+			// appended), so nothing else would remove it and a
+			// retry with the same tag would inherit stale state.
+			limiter.DeleteLimiter(c.tag)
 			return fmt.Errorf("request cert error: %s", err)
 		}
 	}
@@ -112,28 +150,43 @@ func (c *Controller) Start() error {
 	return nil
 }
 
-// Close implement the Close() function of the service interface
+// Close implement the Close() function of the service interface.
+// It is idempotent: concurrent or repeated calls wait for the first
+// one and return nil.
 func (c *Controller) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Mark closed first: a task goroutine that is still fetching from
-	// the panel must not resurrect the node once it acquires mu.
-	c.closed = true
-	// Best-effort final traffic report: without it, everything since
-	// the last push (plus any pending retry buffer) is lost on every
-	// shutdown and config reload.
-	c.drainTrafficToPending()
-	if len(c.pendingTraffic) > 0 {
-		if err := c.apiClient.ReportUserTraffic(c.pendingTraffic); err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("final traffic report on close failed")
-		} else {
-			c.pendingTraffic = nil
+	if c.closed {
+		done := c.closeDone
+		c.mu.Unlock()
+		if done != nil {
+			<-done
 		}
+		return nil
 	}
-	limiter.DeleteLimiter(c.tag)
+	// Mark closed first: a task goroutine that is still fetching from
+	// the panel must not resurrect the node once it acquires mu, and
+	// no new report execution may register itself in reportWG.
+	c.closed = true
+	c.closeDone = make(chan struct{})
+	done := c.closeDone
+	c.mu.Unlock()
+	defer close(done)
+
+	// Wait for an in-flight traffic/online report to finish. Its
+	// snapshot was already taken out of pendingTraffic and drained
+	// from the core, so without this wait a failed report would
+	// merge its traffic back into a dead controller (lost), and a
+	// successful one would land after DelNode / after a reloaded
+	// controller for the same node started reporting. The wait is
+	// bounded by the panel client timeout (traffic + online POST).
+	// mu must not be held here: the report needs it to merge back.
+	c.reportWG.Wait()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Stop the periodic tasks before the final report so no new
+	// execution starts during it (task Close does not wait for a
+	// running Execute, but the closed flag makes those no-op).
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()
 	}
@@ -149,6 +202,22 @@ func (c *Controller) Close() error {
 	if c.onlineIpReportPeriodic != nil {
 		c.onlineIpReportPeriodic.Close()
 	}
+	// Best-effort final traffic report: without it, everything since
+	// the last push (plus any pending retry buffer, including a
+	// just-failed in-flight report merged back above) is lost on
+	// every shutdown and config reload.
+	c.drainTrafficToPending()
+	if len(c.pendingTraffic) > 0 {
+		if err := c.apiClient.ReportUserTraffic(c.pendingTraffic); err != nil {
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Error("final traffic report on close failed")
+		} else {
+			c.pendingTraffic = nil
+		}
+	}
+	limiter.DeleteLimiter(c.tag)
 	err := c.server.DelNode(c.tag)
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)

@@ -30,6 +30,12 @@ func init() {
 }
 
 func TestLego_CreateCertByDns(t *testing.T) {
+	// Integration test against the real ACME server with a fake
+	// Cloudflare token: it can never pass in CI and made the whole
+	// node package red. Opt in explicitly with real credentials.
+	if os.Getenv("V2BX_LEGO_TEST") == "" {
+		t.Skip("set V2BX_LEGO_TEST=1 to run the real ACME integration test")
+	}
 	err := l.CreateCert()
 	if err != nil {
 		t.Error(err)
@@ -37,5 +43,8 @@ func TestLego_CreateCertByDns(t *testing.T) {
 }
 
 func TestLego_RenewCert(t *testing.T) {
+	if os.Getenv("V2BX_LEGO_TEST") == "" {
+		t.Skip("set V2BX_LEGO_TEST=1 to run the real ACME integration test")
+	}
 	log.Println(l.RenewCert())
 }
