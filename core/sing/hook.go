@@ -14,8 +14,8 @@ import (
 	"github.com/emperorkingdom/hello-world/common/counter"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing-tun"
+	N "github.com/sagernet/sing/common/network"
 )
 
 var _ adapter.ConnectionTracker = (*HookServer)(nil)
@@ -90,7 +90,7 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 		log.Error("[", m.Inbound, "] ", "Limited ", m.User, " by ip or conn")
 		return conn
 	} else if b != nil {
-		//conn = rate.NewPacketConnCounter(conn, b)
+		conn = rate.NewPacketConnRateLimiter(conn, b)
 	}
 	if l != nil {
 		destStr := m.Destination.AddrString()

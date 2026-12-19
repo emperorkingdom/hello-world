@@ -378,6 +378,13 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
 			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
+			// Throttle the reader side too: previously only the writer
+			// was rate limited on the DispatchLink path.
+			if tr, ok := outbound.Reader.(buf.TimeoutReader); ok {
+				outbound.Reader = rate.NewRateLimitTimeoutReader(tr, w)
+			} else {
+				outbound.Reader = rate.NewRateLimitTimeoutReader(&buf.TimeoutWrapperReader{Reader: outbound.Reader}, w)
+			}
 		}
 		tActual, _ := d.Counter.LoadOrStore(sessionInbound.Tag, counter.NewTrafficCounter())
 		t := tActual.(*counter.TrafficCounter)

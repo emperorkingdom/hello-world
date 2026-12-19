@@ -114,7 +114,33 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	// the sing core. The bucket is created by CheckLimit on
 	// connect/request events; both directions share it.
 	if limiterinfo.SpeedLimiter != nil {
-		if v, ok := limiterinfo.SpeedLimiter.Load(format.UserTag(h.Tag, id)); ok {
+		taguuid := format.UserTag(h.Tag, id)
+		v, ok := limiterinfo.SpeedLimiter.Load(taguuid)
+		if !ok {
+			// Bucket missing: it is only created on connect/request
+			// events, and UpdateUser / node reload (AddLimiter)
+			// delete it. A long-lived connection would then run
+			// unlimited until the next request event. Recreate it
+			// here when a limit actually applies; CheckLimit with
+			// noSSUDP=false does not recount devices.
+			limited := limiterinfo.SpeedLimit > 0
+			if !limited {
+				if ul, ok := limiterinfo.UserLimitInfo.Load(taguuid); ok {
+					limited = ul.(*limiter.UserLimitInfo).SpeedLimit > 0
+				}
+			}
+			if limited {
+				bucket, reject := limiterinfo.CheckLimit(taguuid, "", false, false)
+				if reject {
+					return false
+				}
+				if bucket != nil {
+					bucket.Wait(int64(tx + rx))
+				}
+				v = nil
+			}
+		}
+		if v != nil {
 			if bucket, ok := v.(*ratelimit.Bucket); ok && bucket != nil {
 				bucket.Wait(int64(tx + rx))
 			}

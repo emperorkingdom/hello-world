@@ -26,6 +26,11 @@ type DNSConfig struct {
 // partial failure), and if the outbound step fails the inbound added by
 // this call is removed again so no half-built node leaks.
 func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	// Options parsed for another core have a nil XrayOptions (selector
+	// fallback); use defaults instead of panicking downstream.
+	if config.XrayOptions == nil {
+		config.XrayOptions = conf.NewXrayOptions()
+	}
 	err := updateDNSConfig(info)
 	if err != nil {
 		return fmt.Errorf("build dns error: %s", err)

@@ -190,3 +190,45 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
 已知限制：sing UDP 不限速、xray 上行不限速、hy2 per-user 限速视核心 API；
 面板断连时重启进程仍需面板恢复（无本地缓存，既有行为）；流量上报响应
 丢失可能重复计数（协议无幂等键）。
+
+### 2026-12-19 15:53 代码推送与下一轮排查
+
+- v0.2.1-wei 代码已推送 emperorkingdom/hello-world master
+  （commit 67f4e602，含完整 sing-box/ 与 sing-vmess/ 子目录，
+  install.sh 已指向 v0.2.1-wei）。GitHub Release v0.2.1-wei 待创建
+  （tag 应指向 67f4e602，上传 V2bX-wei-linux-amd64.tar.gz，
+  SHA256 09ec98442ade61fbf44f1b5ac450f48966f400136c130bb3ba5070a094a3a837）；
+  Release 创建前一键安装链接的下载地址为 404。
+- 下一轮（未发布、未上生产）本地修复：sing UDP 限速接通
+  （common/rate PacketConn + hook 启用，含单测）、xray DispatchLink
+  路径 reader 侧限速补齐、snell 用户索引越界防护。
+  需先在测试实例验证 UDP 限速实测后再发 v0.2.2-wei。
+
+### v0.2.2-wei（2026-12-19 下午，持续排查）
+
+- sing UDP 限速接通（common/rate PacketConn + hook）；实测发现 P0：
+  wrapper 未委托 FrontHeadroom/RearHeadroom，sing packet copy 分配
+  无 headroom 缓冲，shadowsocks AEAD WritePacket ExtendHeader
+  buffer overflow panic（限速用户一发 UDP 就崩进程）。已委托
+  CalculateFront/RearHeadroom 并加单测；复测 SS UDP 限速 2Mbps
+  实测约 0.96Mbps/方向（上下行合并），hy2 core/sing UDP 同样生效，
+  SS TCP 限速约 250KB/s，hy2 TCP 限速约 250KB/s。
+- xray DispatchLink 路径 reader 侧限速补齐；snell 用户索引越界
+  防护 + 空名用户 metadata.User 未赋值修复（潜伏，V2bX 未生成
+  snell 节点）。
+- hy2 per-user 限速 bucket 缺失逃逸修复：UpdateUser/节点重载删
+  bucket 后长连接不限速，LogTraffic 现场重建 bucket。
+- sing/xray AddNode 对异核 Options（SingOptions/XrayOptions 为 nil，
+  如只配 sing 核却有 xray 节点被 selector 回退接管）panic 修复：
+  用默认选项。
+- 启动失败退出码修复：面板不可达等启动失败原退出 0，systemd
+  Restart=on-failure 不重启、节点永久下线；改 os.Exit(1)，
+  实测坏面板退出码 1。
+- 验证：143 独立实例七协议（xray VLESS、hy2 core、sing VMess/
+  Trojan/SS/VLESS/Hy2）实连+3MB 下载全通（sing Reality 需新版
+  客户端，sing-box 1.14.4 客户端握手失败、1.14.10 正常，生产
+  v0.2.1 同样如此，非回归）；5 用户并发流量分别上报误差 <0.5%；
+  设备限制 1 实测第二 IP 被拒；重启恢复用户重同步+实连正常；
+  race 定向测试全过（全量挂起主因 conf TestConf_Watch select{}
+  死等 + 冷缓存编译撑爆 /tmp，非代码问题）。
+- 测试节点 101-107（测试4-*，隐藏）保留；生产换版见下。

@@ -42,7 +42,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	err := c.LoadFromPath(config)
 	if err != nil {
 		log.WithField("err", err).Error("Load config file failed")
-		return
+		os.Exit(1)
 	}
 	switch c.LogConfig.Level {
 	case "debug":
@@ -68,12 +68,12 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	vc, err := vCore.NewCore(c.CoresConfig)
 	if err != nil {
 		log.WithField("err", err).Error("new core failed")
-		return
+		os.Exit(1)
 	}
 	err = vc.Start()
 	if err != nil {
 		log.WithField("err", err).Error("Start core failed")
-		return
+		os.Exit(1)
 	}
 	defer vc.Close()
 	log.Info("Core ", vc.Type(), " started")
@@ -81,7 +81,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	err = nodes.Start(c.NodeConfig, vc)
 	if err != nil {
 		log.WithField("err", err).Error("Run nodes failed")
-		return
+		os.Exit(1)
 	}
 	log.Info("Nodes started")
 	xdns := os.Getenv("XRAY_DNS_PATH")
@@ -115,7 +115,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		})
 		if err != nil {
 			log.WithField("err", err).Error("start watch failed")
-			return
+			os.Exit(1)
 		}
 	}
 	// clear memory

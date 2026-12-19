@@ -53,6 +53,12 @@ type HttpupgradeNetworkConfig struct {
 }
 
 func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
+	// Options parsed for another core (e.g. Core=xray but only the sing
+	// core is configured, so the selector falls back to sing) have a nil
+	// SingOptions; use defaults instead of panicking.
+	if c.SingOptions == nil {
+		c.SingOptions = conf.NewSingOptions()
+	}
 	addr, err := netip.ParseAddr(c.ListenIP)
 	if err != nil {
 		return option.Inbound{}, fmt.Errorf("the listen ip not vail")
