@@ -4,9 +4,9 @@ import (
 	"net"
 	"sync"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/common/counter"
-	vCore "github.com/InazumaV/V2bX/core"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/common/counter"
+	vCore "github.com/emperorkingdom/hello-world/core"
 	"github.com/apernet/hysteria/core/v2/server"
 )
 

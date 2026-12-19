@@ -4,7 +4,7 @@ import (
 	"log"
 	"testing"
 
-	"github.com/InazumaV/V2bX/conf"
+	"github.com/emperorkingdom/hello-world/conf"
 )
 
 var client *Client

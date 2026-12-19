@@ -3,8 +3,8 @@ package hy2
 import (
 	"strings"
 
-	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/conf"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/conf"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"

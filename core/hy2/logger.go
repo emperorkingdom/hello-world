@@ -5,8 +5,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/InazumaV/V2bX/common/format"
-	"github.com/InazumaV/V2bX/limiter"
+	"github.com/emperorkingdom/hello-world/common/format"
+	"github.com/emperorkingdom/hello-world/limiter"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )

@@ -1,5 +1,7 @@
 # V2bX
 
+> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了依赖升级与 bug 修复，内核保持稳定原版。更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
+
 [![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
 
@@ -47,22 +49,22 @@ A V2board node server based on multi core, modified from XrayR.
 ### 一键安装
 
 ```
-wget -N https://raw.githubusercontent.com/wyx2685/V2bX-script/master/install.sh && bash install.sh
+wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh && bash install.sh
 ```
 
 ### 手动安装
 
-[手动安装教程](https://v2bx.v-50.me/v2bx/v2bx-xia-zai-he-an-zhuang/install/manual)
+[手动安装教程（原项目文档）](https://v2bx.v-50.me/v2bx/v2bx-xia-zai-he-an-zhuang/install/manual)
 
 ## 构建
 ``` bash
 # 通过-tags选项指定要编译的内核， 可选 xray， sing, hysteria2
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/InazumaV/V2bX/cmd.version=$version' -s -w -buildid="
+GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/emperorkingdom/hello-world/cmd.version=$version' -s -w -buildid="
 ```
 
 ## 配置文件及详细使用教程
 
-[详细使用教程](https://v2bx.v-50.me/)
+[详细使用教程（原项目文档）](https://v2bx.v-50.me/)
 
 ## 免责声明
 
@@ -71,9 +73,6 @@ GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 
 * 本人不对任何人使用本项目造成的任何后果承担责任。
 * 本人比较多变，因此本项目可能会随想法或思路的变动随性更改项目结构或大规模重构代码，若不能接受请勿使用。
 
-## 赞助
-
-[赞助链接](https://v-50.me/)
 
 ## Thanks
 
@@ -86,4 +85,4 @@ GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 
 
 ## Stars 增长记录
 
-[![Stargazers over time](https://starchart.cc/wyx2685/V2bX.svg)](https://starchart.cc/wyx2685/V2bX)
+[![Stargazers over time](https://starchart.cc/emperorkingdom/hello-world.svg)](https://starchart.cc/emperorkingdom/hello-world)

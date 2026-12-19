@@ -10,7 +10,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/InazumaV/V2bX/conf"
+	"github.com/emperorkingdom/hello-world/conf"
 	"github.com/go-resty/resty/v2"
 )
 
