@@ -732,3 +732,6 @@ SendIP 调研报告迟到后补的三个泄漏口（v0.2.11 的真钉仍有缝�
 
 ## v0.2.12.2-wei（2026-12-20，菜单 15 交互引导）
 - 菜单 15 改成交互引导生成配置：依次问面板地址 ApiHost、面板 token ApiKey、节点 ID、协议（数字选 vless/vmess/trojan/shadowsocks/hysteria2/tuic/anytls）、内核（数字选 xray/sing/hy2，默认按协议推荐：hysteria2→hy2、tuic/anytls→sing、其余 xray）、证书模式（none/self/http/dns/file，默认 none，hysteria2 默认 self 且选 none 自动改 self）。已有配置先备份，JSON 转义特殊字符，python3 校验后原子替换。二进制与 v0.2.12 相同。
+
+## v0.2.12.3-wei（2026-12-20，菜单颜色区分）
+- install.sh 菜单加 ANSI 颜色：青色边框标题、分组分隔线（安装管理/服务控制/开机自启/工具）、编号青色加粗、卸载红色、生成配置/放行端口黄色突出；状态运行中绿/未运行红/未安装黄，开机自启是绿/否黄；成功绿、错误红、警告黄、提示青、步骤蓝。非 tty、NO_COLOR 或 TERM=dumb 时自动关色。0-17 菜单与引导 15 功能不变。二进制与 v0.2.12 相同。
