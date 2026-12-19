@@ -655,3 +655,8 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   明确错误。未部署生产、未推 GitHub、未动 install.sh 版本号。
   注意行为变化：ListenIP 写主机名的旧配置将启动报错（改写 IP）；
   SendIP=0.0.0.0/:: 视为未设置。
+- 已发布 v0.2.10-wei：生产香港.3 2026-12-19 23:17 CST 换版，
+  2750 用户同步，实连出口正确、2MB 下载 200，journal 无
+  error/panic；v0.2.9 备份在 143 可回滚。代码推 GitHub
+  master 030b6d11，包 SHA256
+  02ba925e100ae386321a12a97fc266dd85fb2389de2e4d2cc76b670ae0e8d7f0。
