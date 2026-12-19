@@ -202,7 +202,7 @@ do_install() {
     msg_ok "安装完成。版本信息："
     "$BIN" version || true
     echo ""
-    msg_info "下一步：选 15 按引导生成配置（填面板地址/token/节点ID/协议），再选 4 启动"
+    msg_info "下一步：选 15 按引导生成配置（填面板地址/token/节点ID/协议），生成后自动启动"
     msg_info "以后输 v2bx 就能打开本菜单"
 }
 
@@ -423,7 +423,28 @@ EOF
     if [ "$cert_mode" = "dns" ] || [ "$cert_mode" = "http" ] || [ "$cert_mode" = "file" ] || [ "$cert_mode" = "self" ]; then
         echo "  提醒：证书模式 $cert_mode 需确认 CertDomain 等字段，选 0 可修改"
     fi
-    msg_info "下一步：选 4 启动 V2bX，选 8 看日志确认对接成功"
+    # 生成后自动启动，不用返回菜单按 4
+    if ! is_installed; then
+        msg_warn "V2bX 尚未安装，配置已保存。选 1 安装后会自动按此配置启动"
+        return 0
+    fi
+    if [ ! -f "$SERVICE_FILE" ]; then
+        write_service
+    fi
+    msg_step "==> 自动启动 V2bX（开机自启 + 重启）..."
+    systemctl enable V2bX >/dev/null 2>&1
+    if systemctl restart V2bX 2>/dev/null; then
+        sleep 2
+        if is_running; then
+            msg_ok "V2bX 已启动，状态: 运行中（开机自启: 是）"
+            msg_info "选 8 看日志确认对接成功（应看到节点/用户同步）"
+        else
+            msg_err "V2bX 启动后未运行，请选 8 查看日志排查"
+            systemctl status V2bX --no-pager -n 20 2>/dev/null || true
+        fi
+    else
+        msg_err "V2bX 启动失败，请选 8 查看日志排查（journalctl -u V2bX -n 100）"
+    fi
 }
 
 do_bbr() {
