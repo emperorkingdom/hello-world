@@ -323,6 +323,25 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig, rawDNS panel.RawDNS, 
 			obs[i] = outbounds.OutboundEntry{Name: entry.Name, Outbound: ob}
 		}
 	}
+	// The ACL engine injects an unpinned builtin "direct"
+	// outbound when no entry carries that name; with SendIP set
+	// that would leak egress, so provide a pinned one.
+	if sendAddr != nil && (c.ACL.File != "" || len(c.ACL.Inline) > 0) {
+		hasDirect := false
+		for _, entry := range obs {
+			if strings.EqualFold(entry.Name, "direct") {
+				hasDirect = true
+				break
+			}
+		}
+		if !hasDirect {
+			ob, err := directOutboundWithSendIP(serverConfigOutboundDirect{}, sendAddr)
+			if err != nil {
+				return nil, err
+			}
+			obs = append(obs, outbounds.OutboundEntry{Name: "direct", Outbound: ob})
+		}
+	}
 	var uOb outbounds.PluggableOutbound // "unified" outbound
 
 	// ACL
@@ -697,6 +716,21 @@ func formatAddress(ip string, port int) string {
 func directOutboundWithSendIP(c serverConfigOutboundDirect, sendAddr net.IP) (outbounds.PluggableOutbound, error) {
 	if c.BindIPv4 != "" || c.BindIPv6 != "" || c.BindDevice != "" {
 		return nil, fmt.Errorf("hysteria2 core: SendIP conflicts with outbounds.direct bindIPv4/bindIPv6/bindDevice")
+	}
+	// An explicit mode pinning the other family conflicts;
+	// auto/64/46 are tightened to the SendIP family below.
+	switch strings.ToLower(c.Mode) {
+	case "", "auto", "64", "46":
+	case "4":
+		if sendAddr.To4() == nil {
+			return nil, fmt.Errorf("hysteria2 core: SendIP is IPv6 but outbounds.direct mode is 4")
+		}
+	case "6":
+		if sendAddr.To4() != nil {
+			return nil, fmt.Errorf("hysteria2 core: SendIP is IPv4 but outbounds.direct mode is 6")
+		}
+	default:
+		return nil, fmt.Errorf("hysteria2 core: unknown outbounds.direct mode %q", c.Mode)
 	}
 	if ip4 := sendAddr.To4(); ip4 != nil {
 		return outbounds.NewDirectOutboundBindToIPs(outbounds.DirectOutboundMode4, ip4, nil)

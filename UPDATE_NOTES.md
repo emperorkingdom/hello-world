@@ -1,6 +1,6 @@
 # V2bX 更新说明（2026-12-19）
 
-> 当前版本 **v0.2.11-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
+> 当前版本 **v0.2.12-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
 
 原仓库：https://github.com/wyx2685/V2bX ，HEAD 71277de（2025-12-03），一年多未更新。
 本次原则：**稳定性压倒一切**。能安全升的升，会破坏功能的坚决不升，并说明原因。
@@ -703,3 +703,26 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   /usr/local/V2bX/V2bX.bak-v0.2.10-wei-20261219155424 可回滚。
   包 SHA256
   d30d78cc92a8a11448fcc8cadcd4cedd33621d6b33d6427cb8b4ab733db7566d。
+
+## v0.2.12-wei（2026-12-20 00:02 CST）
+
+SendIP 调研报告迟到后补的三个泄漏口（v0.2.11 的真钉仍有缝）：
+
+- **sing 跨族泄漏**：只绑 inet4 时 IPv6 目的地仍从未钉源地址
+  出去、双栈域名竞速 v6 腿可能胜出。fork 加程序化
+  `InetBindStrict`（不暴露为配置字段、不改变 OriginalPath
+  存量语义）：DefaultDialer 对异族目的地 fail-closed、
+  DialParallel/ListenSerial 先过滤异族地址。实测 sing
+  VLESS(106,SendIP v4)：v4 出口正确、v6 目的地明确失败。
+- **hy2 ACL 内置 direct 泄漏**：ACL 引擎在无同名条目时注入
+  未钉的 builtin direct；SendIP+ACL 时现在补一条钉好的
+  direct 条目。
+- **hy2 mode 冲突**：outbounds.direct mode=6 配 v4 SendIP
+  （或反之）明确报错，auto/64/46 收紧为 SendIP 族。
+- 验证：全包测试全过 + 独立实例实测（见上）+ 生产香港.3
+  2026-12-20 00:02 CST 换版，2709 用户同步（此前测试用户
+  超流量被正确剔除，用户数变化属正常），实连出口正确、
+  2MB 下载 200，journal 无 error/panic；v0.2.11 备份
+  /usr/local/V2bX/V2bX.bak-v0.2.11-wei-20261219160245。
+  包 SHA256
+  d4ae167714b50f5131b42ad9f2bf76da13fe23d7d6853674dc642479942117d2。

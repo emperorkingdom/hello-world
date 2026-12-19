@@ -83,9 +83,13 @@ type DialerOptions struct {
 }
 
 type AbstractDialerOptions struct {
-	BindInterface              string                            `json:"bind_interface,omitempty"`
-	Inet4BindAddress           *badoption.Addr                   `json:"inet4_bind_address,omitempty"`
-	Inet6BindAddress           *badoption.Addr                   `json:"inet6_bind_address,omitempty"`
+	BindInterface    string          `json:"bind_interface,omitempty"`
+	Inet4BindAddress *badoption.Addr `json:"inet4_bind_address,omitempty"`
+	Inet6BindAddress *badoption.Addr `json:"inet6_bind_address,omitempty"`
+	// InetBindStrict rejects destinations of the other address
+	// family instead of dialing them unbound (for v2bx SendIP
+	// egress pinning; programmatic only, not a config field).
+	InetBindStrict             bool                              `json:"-"`
 	BindAddressNoPort          bool                              `json:"bind_address_no_port,omitempty"`
 	ProtectPath                string                            `json:"protect_path,omitempty"`
 	RoutingMark                FwMark                            `json:"routing_mark,omitempty"`

@@ -583,6 +583,7 @@ func (b *Sing) applySendIP(tag string, sendIP string) error {
 	// Changed or missing: replace the outbound.
 	b.clearSendIP(tag)
 	opts := &option.DirectOutboundOptions{}
+	opts.InetBindStrict = true
 	bind := badoption.Addr(addr)
 	if addr.Is4() {
 		opts.Inet4BindAddress = &bind

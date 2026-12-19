@@ -36,3 +36,24 @@ func TestSendIPOutboundConfig(t *testing.T) {
 		t.Fatal("bindIPv4+SendIP conflict accepted")
 	}
 }
+
+func TestSendIPModeConflictAndACLBuiltin(t *testing.T) {
+	if _, err := directOutboundWithSendIP(
+		serverConfigOutboundDirect{Mode: "6"}, net.ParseIP("127.0.0.1")); err == nil {
+		t.Fatal("mode 6 + v4 SendIP accepted")
+	}
+	if _, err := directOutboundWithSendIP(
+		serverConfigOutboundDirect{Mode: "auto"}, net.ParseIP("127.0.0.1")); err != nil {
+		t.Fatalf("mode auto + v4 SendIP: %v", err)
+	}
+	// ACL with only a named direct entry: builtin "direct" must be
+	// provided pinned (build must succeed; leak would be silent).
+	n := &Hysteria2node{Logger: zap.NewNop()}
+	c := &serverConfig{
+		Outbounds: []serverConfigOutboundEntry{{Name: "main", Type: "direct"}},
+	}
+	c.ACL.Inline = []string{"direct(all)"}
+	if _, err := n.getOutboundConfig(c, panel.RawDNS{}, "127.0.0.1"); err != nil {
+		t.Fatalf("ACL+SendIP: %v", err)
+	}
+}

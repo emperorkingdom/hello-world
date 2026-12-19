@@ -56,6 +56,7 @@ type DefaultDialer struct {
 	fallbackNetworkType    []C.InterfaceType
 	networkFallbackDelay   time.Duration
 	networkLastFallback    common.TypedValue[time.Time]
+	strictFamily           int // 4 or 6 when InetBindStrict, else 0
 }
 
 func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDialer, error) {
@@ -264,6 +265,13 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		fallbackNetworkType:    fallbackNetworkType,
 		networkFallbackDelay:   networkFallbackDelay,
 	}
+	if options.InetBindStrict {
+		if options.Inet4BindAddress != nil && options.Inet6BindAddress == nil {
+			defaultDialer.strictFamily = 4
+		} else if options.Inet6BindAddress != nil && options.Inet4BindAddress == nil {
+			defaultDialer.strictFamily = 6
+		}
+	}
 	defaultDialer.canUseNetworkStrategy.Store(true)
 	return defaultDialer, nil
 }
@@ -284,11 +292,40 @@ func setMarkWrapper(networkManager adapter.NetworkManager, mark uint32, isDefaul
 	}
 }
 
+// checkStrictFamily fails closed for the unbound family: with a
+// pinned source address, dialing the other family unbound would
+// leak egress through a different source IP.
+func (d *DefaultDialer) checkStrictFamily(addr netip.Addr) error {
+	if d.strictFamily == 4 && addr.Is6() && !addr.Is4In6() {
+		return E.New("destination is IPv6 but egress is pinned to an IPv4 SendIP")
+	}
+	if d.strictFamily == 6 && addr.Is4() {
+		return E.New("destination is IPv4 but egress is pinned to an IPv6 SendIP")
+	}
+	return nil
+}
+
+func (d *DefaultDialer) filterStrictFamily(addresses []netip.Addr) []netip.Addr {
+	if d.strictFamily == 0 {
+		return addresses
+	}
+	filtered := make([]netip.Addr, 0, len(addresses))
+	for _, addr := range addresses {
+		if d.checkStrictFamily(addr) == nil {
+			filtered = append(filtered, addr)
+		}
+	}
+	return filtered
+}
+
 func (d *DefaultDialer) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
 	if !address.IsValid() {
 		return nil, E.New("invalid address")
 	} else if address.IsDomain() {
 		return nil, E.New("domain not resolved")
+	}
+	if err := d.checkStrictFamily(address.Addr); err != nil {
+		return nil, err
 	}
 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		if d.netns == "" && address.Addr.Zone() == "" && isLinkScoped(address.Addr) {
@@ -332,6 +369,10 @@ func isLinkScoped(addr netip.Addr) bool {
 func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error) {
 	if len(destinationAddresses) == 0 {
 		destinationAddresses = []netip.Addr{destination.Addr}
+	}
+	destinationAddresses = d.filterStrictFamily(destinationAddresses)
+	if len(destinationAddresses) == 0 {
+		return nil, E.New("no destination address in the pinned SendIP address family")
 	}
 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		strategy = nil
@@ -380,6 +421,11 @@ func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string,
 }
 
 func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if destination.Addr.IsValid() {
+		if err := d.checkStrictFamily(destination.Addr); err != nil {
+			return nil, err
+		}
+	}
 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
 		packetConn, err := listener.ListenNetworkNamespace[net.PacketConn](ctx, d.netns, func() (net.PacketConn, error) {
 			listenConfig := d.udpListener
@@ -423,6 +469,10 @@ func (d *DefaultDialer) ICMPControl() control.Func {
 func (d *DefaultDialer) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
 	if len(destinationAddresses) == 0 {
 		destinationAddresses = []netip.Addr{destination.Addr}
+	}
+	destinationAddresses = d.filterStrictFamily(destinationAddresses)
+	if len(destinationAddresses) == 0 {
+		return nil, netip.Addr{}, E.New("no destination address in the pinned SendIP address family")
 	}
 	var errors []error
 	for _, address := range destinationAddresses {
