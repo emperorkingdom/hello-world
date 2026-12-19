@@ -47,10 +47,11 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	default:
 		return fmt.Errorf("xray core does not support node type %q (supports: vmess, vless, shadowsocks, trojan)", info.Type)
 	}
-	// Options parsed for another core have a nil XrayOptions; use
-	// defaults instead of panicking downstream.
-	if config.XrayOptions == nil {
-		config.XrayOptions = conf.NewXrayOptions()
+	// Parse flat per-core options when Core was omitted (single-core
+	// setups never went through the selector); options parsed for
+	// another core fall back to defaults instead of panicking.
+	if err := config.EnsureCoreOptions("xray"); err != nil {
+		return fmt.Errorf("unmarshal option error: %s", err)
 	}
 	inboundConfig, err := buildInbound(config, info, tag)
 	if err != nil {

@@ -1,6 +1,6 @@
 # V2bX 更新说明（2026-12-19）
 
-> 当前版本 **v0.2.9-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
+> 当前版本 **v0.2.10-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
 
 原仓库：https://github.com/wyx2685/V2bX ，HEAD 71277de（2025-12-03），一年多未更新。
 本次原则：**稳定性压倒一切**。能安全升的升，会破坏功能的坚决不升，并说明原因。
@@ -612,3 +612,46 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   install.sh 指向 v0.2.9-wei，包
   V2bX-wei-linux-amd64.tar.gz SHA256
   e2f83a529356df84feed59ef6a50b4b0ea35f12ab8eb0f2b122fb9ca1112f6dd。
+
+### 未发布（信号/时间/磁盘/IPv6/大用户量/极端配置，2026-12-19 晚）
+
+- **信号/退出**：配置重载与关机改 lifecycleGate 闩锁，关机开始后
+  排队的重载不再复活节点/内核与退出竞态；关机中第二个
+  SIGINT/SIGTERM 强制退出（此前被 Notify 吞掉，只能等 systemd
+  超时 SIGKILL）；Node.Close 改有界并行（8），多节点+面板已死时
+  关机不再约 20 秒/节点串行；重载时应用 Log.Level（Output 变更
+  打 Warn 需重启）；启动失败退出前关内核。
+- **IPv6/地址**：ListenIP/SendIP 配置加载时规范化校验（去 []、
+  空 ListenIP 回默认、主机名/拼写错误/zone 明确报错）——此前
+  xray 把非 IP 的 ListenIP 当域名、IP 为 nil，静默监听全部网卡；
+  未指定 SendIP（0.0.0.0/::，含默认值）规范化为未设置，不再把
+  xray DNS 限制成仅 A 或仅 AAAA；sing/hy2 设置 SendIP 打 Warn
+  明示忽略（此前假装钉出站）；hy2 formatAddress 改 JoinHostPort
+  （[::1] 不再拼成 [[::1]]）；xray inbound 二次校验。
+- **配置极端值**：扁平 per-core 选项（EnableDNS/EnableTFO/
+  MultiplexConfig 等）在未写 Core 时终于真正解析（此前 selector
+  重解析 RawOptions 时 Core 仍为空、什么都没解析，单核更是从不
+  解析，配置被静默忽略），嵌套 XrayOptions/SingOptions 对象优先；
+  EnableDNS + 默认 DNSType=AsIs 不再是空操作（隐含 UseIP）；
+  sing Brutal Mbps 钳制；xray ConnectionConfig 超时/BufferSize
+  钳制（int32 乘法溢出/每连接 GB 级缓冲）。
+- **时间/时钟**：动态限速过期改单调时钟截止（NTP 跳变不再提前
+  解除/长时间延长）；hy2 日志限频改单调 Sub（时钟回拨不再
+  长时间吞错误日志）；common/task SetInterval 立即唤醒重算
+  （缩短间隔不再等旧间隔走完），间隔上限 7 天；自签证书
+  NotBefore 回拨 1 小时、随机序列号、IP（含 IPv6）域名写 IP SAN、
+  空域名明确报错。
+- **磁盘**：Log.Output 文件日志 100MiB 轮转+1 备份（此前无界
+  增长直至磁盘满拖死证书/DNS/geo 写入），自动建父目录；geo
+  下载超限明确报错（此前静默截断）、Sync/Close 错误检查（磁盘
+  满不再把截断文件 rename 覆盖好库）、负 GeoUpdateInterval 不再
+  每次重载重下；xray DNS 原子写改唯一临时名+fsync+失败清理。
+- **大用户量**：mergeOnlineMaps 单源无重复/未超限时零拷贝返回
+  （此前每上报周期每用户一个 seen map + 全量拷贝，10 万在线
+  用户时纯 GC 压力；基准约 1.7ms/op），多源去重改单 map。
+- 验证：全内核 tags 构建 + `go vet ./...`（含全 tags）干净 +
+  全包测试全过 + 定向 race（node/limiter/cmd/common-task/
+  core-hy2/core）全过；坏 ListenIP 配置实测退出码 1 并给出
+  明确错误。未部署生产、未推 GitHub、未动 install.sh 版本号。
+  注意行为变化：ListenIP 写主机名的旧配置将启动报错（改写 IP）；
+  SendIP=0.0.0.0/:: 视为未设置。

@@ -78,7 +78,23 @@ type UserLimitInfo struct {
 	DeviceLimit       int
 	DynamicSpeedLimit int
 	ExpireTime        int64
-	mu                sync.Mutex
+	// expireAt is the dynamic-limit deadline as a time.Time
+	// (with monotonic reading when set via
+	// UpdateDynamicSpeedLimit from time.Now().Add). Comparing
+	// wall-clock Unix seconds meant an NTP step / manual clock
+	// change expired limits early (forward jump) or extended
+	// them for hours (backward jump).
+	expireAt time.Time
+	mu       sync.Mutex
+}
+
+// dynamicExpired reports whether the dynamic limit deadline has
+// passed. Caller must hold u.mu.
+func (u *UserLimitInfo) dynamicExpired(now time.Time) bool {
+	if !u.expireAt.IsZero() {
+		return !now.Before(u.expireAt)
+	}
+	return u.ExpireTime != 0 && u.ExpireTime < now.Unix()
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
@@ -185,6 +201,7 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 		info.mu.Lock()
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
+		info.expireAt = expire
 		info.mu.Unlock()
 		// Drop the cached bucket: the hy2 core re-reads the bucket
 		// map per traffic chunk, so deleting it makes a long-lived
@@ -220,8 +237,7 @@ func (l *Limiter) SpeedLimitApplies(taguuid string) bool {
 	if u.SpeedLimit > 0 {
 		return true
 	}
-	return u.DynamicSpeedLimit > 0 &&
-		(u.ExpireTime == 0 || u.ExpireTime >= time.Now().Unix())
+	return u.DynamicSpeedLimit > 0 && !u.dynamicExpired(time.Now())
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline bool) (Bucket *ratelimit.Bucket, Reject bool) {
@@ -238,7 +254,7 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 		u.mu.Lock()
 		deviceLimit = u.DeviceLimit
 		uid = u.UID
-		expired := u.ExpireTime < time.Now().Unix() && u.ExpireTime != 0
+		expired := u.DynamicSpeedLimit > 0 && u.dynamicExpired(time.Now())
 		if expired {
 			// Dynamic limit expired: clear it and fall back to the
 			// static limit. (Previously the whole UserLimitInfo was
@@ -247,6 +263,7 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, countOnline 
 			// list change.)
 			u.DynamicSpeedLimit = 0
 			u.ExpireTime = 0
+			u.expireAt = time.Time{}
 			userLimit = u.SpeedLimit
 		} else {
 			userLimit = determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)

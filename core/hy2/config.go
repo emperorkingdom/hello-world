@@ -647,8 +647,12 @@ func extractPortFromAddr(addr string) int {
 }
 
 func formatAddress(ip string, port int) string {
-	if strings.Contains(ip, ":") {
-		return fmt.Sprintf("[%s]:%d", ip, port)
+	// JoinHostPort handles IPv6 bracketing (and an already
+	// bracketed "[::1]" copied from a URL, which the old
+	// Sprintf turned into the unresolvable "[[::1]]:port").
+	ip = strings.TrimSpace(ip)
+	if len(ip) >= 2 && ip[0] == '[' && ip[len(ip)-1] == ']' {
+		ip = ip[1 : len(ip)-1]
 	}
-	return fmt.Sprintf("%s:%d", ip, port)
+	return net.JoinHostPort(ip, strconv.Itoa(port))
 }

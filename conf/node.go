@@ -3,6 +3,7 @@ package conf
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -183,16 +184,19 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	}
 	o.Name = strings.TrimSpace(o.Name)
 	o.CoreName = strings.TrimSpace(o.CoreName)
-	o.ListenIP = strings.TrimSpace(o.ListenIP)
-	o.SendIP = strings.TrimSpace(o.SendIP)
+	if err := o.normalizeIPs(); err != nil {
+		return err
+	}
 	o.Core = strings.ToLower(strings.TrimSpace(o.Core))
 	switch o.Core {
 	case "xray":
-		o.XrayOptions = NewXrayOptions()
-		return json.Unmarshal(data, o.XrayOptions)
+		o.RawOptions = data
+		o.XrayOptions = nil
+		return o.EnsureCoreOptions("xray")
 	case "sing":
-		o.SingOptions = NewSingOptions()
-		return json.Unmarshal(data, o.SingOptions)
+		o.RawOptions = data
+		o.SingOptions = nil
+		return o.EnsureCoreOptions("sing")
 	case "hysteria2":
 		o.RawOptions = data
 		return nil
@@ -205,4 +209,132 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("unsupported Core %q: must be xray, sing or hysteria2", o.Core)
 	}
 	return nil
+}
+
+// stripIPBrackets removes the [] around an IPv6 literal copied from
+// a URL/host:port ("[::1]"). The three cores disagreed on it: xray
+// stripped it, sing rejected it, hy2 built "[[::1]]:port" and failed.
+func stripIPBrackets(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+// normalizeIPs validates ListenIP/SendIP at config load. This is a
+// safety fix, not just tidiness: xray's ParseAddress turns anything
+// that is not an IP literal into a *domain* address whose IP() is
+// nil, so a typo'd ListenIP ("127.0.0.01", "localhost") silently
+// listened on ALL interfaces instead of the intended one, while
+// sing rejected it and hy2 resolved it. All cores now see the same
+// canonical IP literal or a clear config error.
+//
+// An empty ListenIP means the historical default wildcard. An
+// unspecified SendIP (0.0.0.0 / ::, including the built-in default)
+// is normalized to "" (unset): as an xray sendThrough it is not a
+// real source address, but its address family still restricted
+// xray's DNS lookup to A-only (0.0.0.0) or AAAA-only (::), breaking
+// IPv6-only / IPv4-only destinations when EnableDNS was on. The
+// xray sendThrough keywords "origin"/"srcip" are preserved.
+func (o *Options) normalizeIPs() error {
+	o.ListenIP = stripIPBrackets(o.ListenIP)
+	if o.ListenIP == "" {
+		o.ListenIP = "0.0.0.0"
+	}
+	addr, err := netip.ParseAddr(o.ListenIP)
+	if err != nil {
+		return fmt.Errorf("invalid ListenIP %q: must be an IP address (e.g. 0.0.0.0, ::, 127.0.0.1)", o.ListenIP)
+	}
+	if addr.Zone() != "" {
+		// xray cannot express a zone and would fall back to a
+		// wildcard listen; reject instead of silently widening.
+		return fmt.Errorf("invalid ListenIP %q: IPv6 zone is not supported by all cores", o.ListenIP)
+	}
+	o.ListenIP = addr.String()
+
+	o.SendIP = stripIPBrackets(o.SendIP)
+	if o.SendIP == "" || o.SendIP == "origin" || o.SendIP == "srcip" {
+		return nil
+	}
+	addr, err = netip.ParseAddr(o.SendIP)
+	if err != nil {
+		return fmt.Errorf("invalid SendIP %q: must be an IP address", o.SendIP)
+	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("invalid SendIP %q: IPv6 zone is not supported by all cores", o.SendIP)
+	}
+	if addr.IsUnspecified() {
+		o.SendIP = ""
+		return nil
+	}
+	o.SendIP = addr.String()
+	return nil
+}
+
+// EnsureCoreOptions parses the flat per-core option fields
+// (EnableDNS, EnableTFO, MultiplexConfig, ...) from RawOptions for
+// the core that will actually run the node. Previously they were
+// only parsed when the operator also wrote "Core" explicitly: with
+// Core omitted (the common case) the selector re-unmarshalled
+// RawOptions into Options, which still had Core=="" and parsed
+// nothing, and a single-core setup never parsed them at all — so
+// e.g. EnableDNS/EnableProxyProtocol in the config were silently
+// ignored. A nested "XrayOptions"/"SingOptions" object, if present,
+// is applied after the flat fields and wins. Idempotent: an
+// already-parsed options struct is left alone.
+func (o *Options) EnsureCoreOptions(coreType string) error {
+	switch coreType {
+	case "xray":
+		if o.XrayOptions != nil {
+			return nil
+		}
+		opts := NewXrayOptions()
+		if err := parseCoreOptionFields(o.RawOptions, "XrayOptions", opts); err != nil {
+			return err
+		}
+		o.XrayOptions = opts
+	case "sing":
+		if o.SingOptions != nil {
+			clampSingOptions(o.SingOptions)
+			return nil
+		}
+		opts := NewSingOptions()
+		if err := parseCoreOptionFields(o.RawOptions, "SingOptions", opts); err != nil {
+			return err
+		}
+		clampSingOptions(opts)
+		o.SingOptions = opts
+	}
+	return nil
+}
+
+func parseCoreOptionFields(raw json.RawMessage, nestedKey string, opts any) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, opts); err != nil {
+		return err
+	}
+	var nested map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &nested); err != nil {
+		return err
+	}
+	if v, ok := nested[nestedKey]; ok && len(v) > 0 && string(v) != "null" {
+		if err := json.Unmarshal(v, opts); err != nil {
+			return fmt.Errorf("unmarshal %s error: %w", nestedKey, err)
+		}
+	}
+	return nil
+}
+
+// clampSingOptions bounds sing multiplex Brutal rates like every
+// other Mbps value: a negative/huge value cast to uint64 in
+// sing-box wrapped into an absurd bandwidth.
+func clampSingOptions(o *SingOptions) {
+	if o == nil || o.Multiplex == nil {
+		return
+	}
+	o.Multiplex.Brutal.UpMbps = clampLimit(o.Multiplex.Brutal.UpMbps)
+	o.Multiplex.Brutal.DownMbps = clampLimit(o.Multiplex.Brutal.DownMbps)
 }

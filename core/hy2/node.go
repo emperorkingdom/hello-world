@@ -49,6 +49,12 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		}
 		return fmt.Errorf("hysteria2 core does not support node type %q", typ)
 	}
+	if config.SendIP != "" {
+		// SendIP only pins the xray freedom outbound; the hy2
+		// direct outbound has no source-IP wiring. Warn instead
+		// of letting the operator believe egress is pinned.
+		h.Logger.Warn("SendIP ignored on hysteria2 core", zap.String("tag", tag))
+	}
 	// Panel DNS routes are applied in getOutboundConfig (dns.go);
 	// unusable entries degrade to the default resolver with warnings
 	// there, never failing the node.

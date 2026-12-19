@@ -15,6 +15,7 @@ type Task struct {
 	access   sync.Mutex
 	running  bool
 	stop     chan struct{}
+	wake     chan struct{}
 }
 
 func (t *Task) GetInterval() time.Duration {
@@ -32,6 +33,10 @@ func effectiveInterval(d time.Duration) time.Duration {
 		return time.Minute
 	case d < time.Second:
 		return time.Second
+	case d > 7*24*time.Hour:
+		// Cap absurd values: a multi-year interval would
+		// effectively disable the task (and overflow timers).
+		return 7 * 24 * time.Hour
 	default:
 		return d
 	}
@@ -40,7 +45,18 @@ func effectiveInterval(d time.Duration) time.Duration {
 func (t *Task) SetInterval(d time.Duration) {
 	t.access.Lock()
 	t.Interval = d
+	wake := t.wake
 	t.access.Unlock()
+	// Wake the run loop so the new interval applies now instead
+	// of after the old one elapses (shrinking a 24h cert-renewal
+	// or a long panel interval otherwise took effect a day late
+	// unless the caller also restarted the task).
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (t *Task) Start(first bool) error {
@@ -52,6 +68,8 @@ func (t *Task) Start(first bool) error {
 	t.running = true
 	stop := make(chan struct{})
 	t.stop = stop
+	wake := make(chan struct{}, 1)
+	t.wake = wake
 	t.access.Unlock()
 
 	go func() {
@@ -66,9 +84,16 @@ func (t *Task) Start(first bool) error {
 		}
 		for {
 			interval := effectiveInterval(t.GetInterval())
+			timer := time.NewTimer(interval)
 			select {
-			case <-time.After(interval):
+			case <-timer.C:
+			case <-wake:
+				// Interval changed: recompute and restart
+				// the wait with the new interval.
+				timer.Stop()
+				continue
 			case <-stop:
+				timer.Stop()
 				return
 			}
 			if err := t.execute(); err != nil {

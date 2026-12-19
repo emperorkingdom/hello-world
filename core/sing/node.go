@@ -91,12 +91,19 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 	default:
 		return option.Inbound{}, fmt.Errorf("sing core does not support node type %q", info.Type)
 	}
-	// Options parsed for another core have a nil SingOptions; use
-	// defaults instead of panicking.
-	if c.SingOptions == nil {
-		c.SingOptions = conf.NewSingOptions()
+	// Parse flat per-core options when Core was omitted; options
+	// parsed for another core fall back to defaults.
+	if err := c.EnsureCoreOptions("sing"); err != nil {
+		return option.Inbound{}, fmt.Errorf("unmarshal option error: %s", err)
 	}
-	addr, err := netip.ParseAddr(c.ListenIP)
+	listenIP := strings.TrimSpace(c.ListenIP)
+	if len(listenIP) >= 2 && listenIP[0] == '[' && listenIP[len(listenIP)-1] == ']' {
+		listenIP = listenIP[1 : len(listenIP)-1]
+	}
+	if listenIP == "" {
+		listenIP = "0.0.0.0"
+	}
+	addr, err := netip.ParseAddr(listenIP)
 	if err != nil {
 		return option.Inbound{}, fmt.Errorf("invalid ListenIP %q for sing core: must be an IP address", c.ListenIP)
 	}
@@ -463,6 +470,15 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 }
 
 func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	if info == nil {
+		return fmt.Errorf("sing core: node %q has no node info", tag)
+	}
+	if config.SendIP != "" {
+		// SendIP only pins the xray freedom outbound; sing has no
+		// per-node source-IP wiring here. Warn instead of letting
+		// the operator believe egress is pinned to that address.
+		b.logFactory.NewLogger("v2bx").Warn("SendIP ignored on sing core for node ", tag)
+	}
 	if len(info.RawDNS.DNSJson) != 0 || len(info.RawDNS.DNSMap) != 0 {
 		// sing DNS is fixed at box creation; panel DNS routes
 		// cannot be applied per node. Warn instead of silently

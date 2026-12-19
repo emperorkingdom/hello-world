@@ -9,6 +9,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/emperorkingdom/hello-world/common/file"
@@ -167,22 +169,45 @@ func certPairLoadable(cfg *conf.CertConfig) bool {
 }
 
 func generateSelfSslCertificate(domain, certPath, keyPath string) error {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return fmt.Errorf("cert domain is empty: set CertDomain for CertMode self")
+	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return err
 	}
+	// Random serial: Unix-second serials collide when a cert is
+	// regenerated within the same second, and some clients cache
+	// by issuer+serial.
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
 	tmpl := &x509.Certificate{
 		Version:      3,
-		SerialNumber: big.NewInt(time.Now().Unix()),
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName: domain,
 		},
-		DNSNames:              []string{domain},
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(30, 0, 0),
+		// Backdate an hour: a client whose clock is slightly
+		// behind the server otherwise rejects the fresh cert as
+		// not yet valid.
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.AddDate(30, 0, 0),
+	}
+	if ip := net.ParseIP(strings.Trim(domain, "[]")); ip != nil {
+		// IP-literal domain (incl. IPv6): verifying clients look
+		// for an IP SAN, a DNS SAN containing the literal never
+		// matches.
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{domain}
 	}
 	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {

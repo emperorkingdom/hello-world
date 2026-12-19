@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/emperorkingdom/hello-world/common/format"
@@ -19,18 +19,31 @@ type serverLogger struct {
 	errLogThrottle logThrottle
 }
 
-// logThrottle allows one log line per minute per instance.
+// logThrottle allows one log line per minute per instance. It
+// compares time.Time values from time.Now, whose monotonic
+// reading makes Sub immune to wall-clock steps: the previous
+// UnixNano comparison meant a backward clock step (NTP, manual
+// set) suppressed these error logs until wall time caught up,
+// potentially for hours.
 type logThrottle struct {
-	last atomic.Int64 // unix nano
+	mu   sync.Mutex
+	last time.Time
+	now  func() time.Time
 }
 
 func (t *logThrottle) allow() bool {
-	now := time.Now().UnixNano()
-	last := t.last.Load()
-	if now-last < int64(time.Minute) {
+	nowFn := t.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.last.IsZero() && now.Sub(t.last) < time.Minute {
 		return false
 	}
-	return t.last.CompareAndSwap(last, now)
+	t.last = now
+	return true
 }
 
 var logLevelMap = map[string]zapcore.Level{

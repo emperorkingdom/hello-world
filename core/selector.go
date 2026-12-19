@@ -214,13 +214,13 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 	}
 	if len(option.Core) == 0 {
 		// Parse the flat per-core options for the chosen core.
-		// Keep RawOptions: clearing it made every later AddNode
-		// (node reload) fail to unmarshal, and UnmarshalJSON may
-		// reset Core to "" from the raw JSON, so restore it after.
-		if len(option.RawOptions) > 0 {
-			if err := option.UnmarshalJSON(option.RawOptions); err != nil {
-				return fmt.Errorf("unmarshal option error: %s", err)
-			}
+		// The previous implementation re-unmarshalled RawOptions
+		// into Options, but with Core still "" that parsed no
+		// per-core fields at all, so flat options (EnableDNS,
+		// EnableTFO, ...) were silently ignored unless the
+		// operator also pinned Core explicitly.
+		if err := option.EnsureCoreOptions(core.Type()); err != nil {
+			return fmt.Errorf("unmarshal option error: %s", err)
 		}
 		option.Core = core.Type()
 	}

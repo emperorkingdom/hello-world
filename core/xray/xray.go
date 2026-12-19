@@ -59,14 +59,36 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 }
 
 func parseConnectionConfig(c *conf.XrayConnectionConfig) (policy *coreConf.Policy) {
+	// Clamp extremes on a copy: BufferSize is multiplied by 1024
+	// in int32 by xray (a huge value wraps negative / allocates
+	// gigabytes per connection), and timeout seconds are turned
+	// into time.Duration downstream (a huge uint32 overflows).
+	// Negative BufferSize keeps xray's -1 "unlimited" meaning.
+	clampTimeout := func(v uint32) uint32 {
+		if v > 86400 {
+			return 86400
+		}
+		return v
+	}
+	handshake := clampTimeout(c.Handshake)
+	connIdle := clampTimeout(c.ConnIdle)
+	uplinkOnly := clampTimeout(c.UplinkOnly)
+	downlinkOnly := clampTimeout(c.DownlinkOnly)
+	bufferSize := c.BufferSize
+	switch {
+	case bufferSize < -1:
+		bufferSize = -1
+	case bufferSize > 4096: // KB per connection; default 64
+		bufferSize = 4096
+	}
 	policy = &coreConf.Policy{
 		StatsUserUplink:   true,
 		StatsUserDownlink: true,
-		Handshake:         &c.Handshake,
-		ConnectionIdle:    &c.ConnIdle,
-		UplinkOnly:        &c.UplinkOnly,
-		DownlinkOnly:      &c.DownlinkOnly,
-		BufferSize:        &c.BufferSize,
+		Handshake:         &handshake,
+		ConnectionIdle:    &connIdle,
+		UplinkOnly:        &uplinkOnly,
+		DownlinkOnly:      &downlinkOnly,
+		BufferSize:        &bufferSize,
 	}
 	return
 }

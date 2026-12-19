@@ -81,13 +81,18 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		os.Exit(1)
 	}
 	applyLogLevel(c.LogConfig.Level)
-	if c.LogConfig.Output != "" {
-		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	initialLogOutput := c.LogConfig.Output
+	if initialLogOutput != "" {
+		// Size-capped rotation: a plain append file grew without
+		// bound until the disk filled, after which cert renewal,
+		// DNS/geo writes and everything else started failing.
+		// (Stdout/journald, the default, already rotates.)
+		w, err := newRotatingWriter(initialLogOutput, defaultLogMaxBytes)
 		if err != nil {
 			log.WithField("err", err).Error("Open log file failed, using stdout instead")
 		} else {
-			defer f.Close()
-			log.SetOutput(f)
+			defer w.Close()
+			log.SetOutput(w)
 		}
 	}
 	limiter.Init()
@@ -100,6 +105,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	err = vc.Start()
 	if err != nil {
 		log.WithField("err", err).Error("Start core failed")
+		_ = vc.Close()
 		os.Exit(1)
 	}
 	// Close whichever core is current at exit (reload replaces vc;
@@ -110,46 +116,55 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	err = nodes.Start(c.NodeConfig, vc)
 	if err != nil {
 		log.WithField("err", err).Error("Run nodes failed")
+		_ = vc.Close()
 		os.Exit(1)
 	}
 	log.Info("Nodes started")
 	xdns := os.Getenv("XRAY_DNS_PATH")
 	sdns := os.Getenv("SING_DNS_PATH")
-	// reloadMu serializes config reload (watch goroutine) against
+	// gate serializes config reload (watch goroutine) against
 	// shutdown (signal path): both close/start nodes and swap vc,
 	// and racing them could double-close controllers or leak the
-	// freshly started core.
-	var reloadMu sync.Mutex
+	// freshly started core. It also remembers shutdown has begun:
+	// the mutex alone did not stop a reload that was queued in
+	// the watcher from starting *after* nodes.Close() returned
+	// and the signal path unlocked, resurrecting nodes/core while
+	// the deferred vc.Close() and process exit were in flight.
+	var gate lifecycleGate
 	if watch {
 		err = c.Watch(config, xdns, sdns, func() {
-			reloadMu.Lock()
-			defer reloadMu.Unlock()
-			nodes.Close()
-			err = vc.Close()
-			if err != nil {
-				log.WithField("err", err).Error("Restart node failed")
-			}
-			vc, err = vCore.NewCore(c.CoresConfig)
-			if err != nil {
-				// Old core/nodes are already closed; exiting lets
-				// systemd restart with the new config instead of
-				// the process idling with no nodes running.
-				log.WithField("err", err).Error("New core failed, exiting for restart")
-				os.Exit(1)
-			}
-			err = vc.Start()
-			if err != nil {
-				log.WithField("err", err).Error("Start core failed, exiting for restart")
-				os.Exit(1)
-			}
-			log.Info("Core ", vc.Type(), " restarted")
-			err = nodes.Start(c.NodeConfig, vc)
-			if err != nil {
-				log.WithField("err", err).Error("Run nodes failed, exiting for restart")
-				os.Exit(1)
-			}
-			log.Info("Nodes restarted")
-			runtime.GC()
+			gate.reload(func() {
+				applyLogLevel(c.LogConfig.Level)
+				if c.LogConfig.Output != initialLogOutput {
+					log.Warn("Log.Output change requires a restart to take effect")
+				}
+				nodes.Close()
+				err = vc.Close()
+				if err != nil {
+					log.WithField("err", err).Error("Restart node failed")
+				}
+				vc, err = vCore.NewCore(c.CoresConfig)
+				if err != nil {
+					// Old core/nodes are already closed; exiting lets
+					// systemd restart with the new config instead of
+					// the process idling with no nodes running.
+					log.WithField("err", err).Error("New core failed, exiting for restart")
+					os.Exit(1)
+				}
+				err = vc.Start()
+				if err != nil {
+					log.WithField("err", err).Error("Start core failed, exiting for restart")
+					os.Exit(1)
+				}
+				log.Info("Core ", vc.Type(), " restarted")
+				err = nodes.Start(c.NodeConfig, vc)
+				if err != nil {
+					log.WithField("err", err).Error("Run nodes failed, exiting for restart")
+					os.Exit(1)
+				}
+				log.Info("Nodes restarted")
+				runtime.GC()
+			})
 		})
 		if err != nil {
 			log.WithField("err", err).Error("start watch failed")
@@ -160,13 +175,56 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	runtime.GC()
 	// wait exit signal
 	{
-		osSignals := make(chan os.Signal, 1)
+		osSignals := make(chan os.Signal, 2)
 		signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(osSignals)
 		<-osSignals
-		reloadMu.Lock()
-		// Close nodes first so controllers can drain and report
-		// their final traffic before the core goes away.
-		nodes.Close()
-		reloadMu.Unlock()
+		// A second signal during shutdown forces exit. Shutdown
+		// can legitimately take tens of seconds (final traffic
+		// reports against a dead panel, per node), and with
+		// signal.Notify still registered the second Ctrl-C /
+		// SIGTERM was swallowed, leaving SIGKILL as the only way
+		// out before systemd's stop timeout.
+		go func() {
+			sig := <-osSignals
+			log.WithField("signal", sig.String()).Warn("second signal received, forcing exit")
+			if sig == syscall.SIGINT {
+				os.Exit(130)
+			}
+			os.Exit(143)
+		}()
+		gate.shutdown(func() {
+			// Close nodes first so controllers can drain and
+			// report their final traffic before the core goes
+			// away (deferred vc.Close above).
+			nodes.Close()
+		})
 	}
+}
+
+// lifecycleGate serializes config reload against shutdown and
+// latches the shutting-down state so a reload queued before the
+// signal cannot run after shutdown has started.
+type lifecycleGate struct {
+	mu           sync.Mutex
+	shuttingDown bool
+}
+
+// reload runs fn unless shutdown has begun; reports whether it ran.
+func (g *lifecycleGate) reload(fn func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shuttingDown {
+		log.Info("config reload skipped: shutdown in progress")
+		return false
+	}
+	fn()
+	return true
+}
+
+func (g *lifecycleGate) shutdown(fn func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shuttingDown = true
+	fn()
 }

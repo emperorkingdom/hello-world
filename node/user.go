@@ -44,29 +44,91 @@ const (
 )
 
 // mergeOnlineMaps unions uid->IPs maps with dedup, capped as above.
+// Callers pass maps they own (the pending buffer is cleared by the
+// caller, the fresh report map is built for this call), so a single
+// in-cap, duplicate-free source is returned as-is: at 100k online
+// users the previous implementation allocated a seen-map per user
+// plus a full copy on every report cycle, even in the common
+// no-pending case.
 func mergeOnlineMaps(maps ...map[int][]string) map[int][]string {
+	var single map[int][]string
+	sources := 0
+	entries := 0
+	for _, m := range maps {
+		if len(m) == 0 {
+			continue
+		}
+		sources++
+		single = m
+		for _, ips := range m {
+			entries += len(ips)
+		}
+	}
+	if sources == 0 {
+		return make(map[int][]string)
+	}
+	if sources == 1 && entries <= maxPendingOnlineIPsTotal && onlineMapClean(single) {
+		return single
+	}
+	if entries > maxPendingOnlineIPsTotal {
+		entries = maxPendingOnlineIPsTotal
+	}
 	out := make(map[int][]string)
-	seen := make(map[int]map[string]bool)
+	type uidIP struct {
+		uid int
+		ip  string
+	}
+	seen := make(map[uidIP]struct{}, entries)
 	total := 0
 	for _, m := range maps {
 		for uid, ips := range m {
-			if seen[uid] == nil {
-				seen[uid] = make(map[string]bool)
-			}
 			for _, ip := range ips {
 				if total >= maxPendingOnlineIPsTotal ||
 					len(out[uid]) >= maxPendingOnlineIPsPerUser {
 					continue
 				}
-				if !seen[uid][ip] {
-					seen[uid][ip] = true
-					out[uid] = append(out[uid], ip)
-					total++
+				key := uidIP{uid, ip}
+				if _, dup := seen[key]; dup {
+					continue
 				}
+				seen[key] = struct{}{}
+				out[uid] = append(out[uid], ip)
+				total++
 			}
 		}
 	}
 	return out
+}
+
+// onlineMapClean reports whether m is within the per-user cap and
+// has no duplicate IPs per user, so it can be used without copying.
+func onlineMapClean(m map[int][]string) bool {
+	for _, ips := range m {
+		if len(ips) > maxPendingOnlineIPsPerUser {
+			return false
+		}
+		if len(ips) <= 1 {
+			continue
+		}
+		if len(ips) <= 8 {
+			for i := range ips {
+				for j := i + 1; j < len(ips); j++ {
+					if ips[i] == ips[j] {
+						return false
+					}
+				}
+			}
+			continue
+		}
+		seen := make(map[string]struct{}, len(ips))
+		for _, ip := range ips {
+			if _, dup := seen[ip]; dup {
+				return false
+			}
+			seen[ip] = struct{}{}
+		}
+	}
+	return true
 }
 
 // accumulateDynamicTraffic adds freshly drained traffic to the

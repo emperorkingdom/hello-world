@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -159,9 +160,39 @@ func saveDnsConfig(dns []byte, dnsPath string) error {
 		return err
 	}
 	// Atomic write so the watcher never reads a truncated file.
-	tmp := dnsPath + ".tmp"
-	if err := os.WriteFile(tmp, dns, 0644); err != nil {
+	// Unique temp name (a fixed ".tmp" collided with another
+	// process sharing the path and left partial files behind on
+	// write errors, e.g. disk full), flushed before rename so a
+	// power loss cannot leave an empty DNS file that then fails
+	// every core reload.
+	dir := filepath.Dir(dnsPath)
+	tmpFile, err := os.CreateTemp(dir, ".v2bx-dns-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, dnsPath)
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp)
+	if err := tmpFile.Chmod(0644); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(dns); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dnsPath); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }

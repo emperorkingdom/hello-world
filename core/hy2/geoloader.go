@@ -22,6 +22,10 @@ const (
 	geoDefaultUpdateInterval = 7 * 24 * time.Hour // 7 days
 )
 
+// geoMaxDownloadBytes caps a geo database download; a var so tests
+// can exercise the overflow path without streaming 256MiB.
+var geoMaxDownloadBytes int64 = 256 << 20
+
 var _ acl.GeoLoader = (*GeoLoader)(nil)
 
 // GeoLoader provides the on-demand GeoIP/GeoSite database
@@ -50,11 +54,12 @@ func (l *GeoLoader) shouldDownload(filename string) bool {
 		return true
 	}
 	dt := time.Since(info.ModTime())
-	if l.UpdateInterval == 0 {
+	// A negative interval (config typo) made dt > interval always
+	// true, re-downloading tens of MB on every node reload.
+	if l.UpdateInterval <= 0 {
 		return dt > geoDefaultUpdateInterval
-	} else {
-		return dt > l.UpdateInterval
 	}
+	return dt > l.UpdateInterval
 }
 
 func (l *GeoLoader) downloadAndCheck(filename, url string, checkFunc func(filename string) error) error {
@@ -83,13 +88,33 @@ func (l *GeoLoader) downloadAndCheck(filename, url string, checkFunc func(filena
 	}
 	defer os.Remove(f.Name())
 
-	_, err = io.Copy(f, io.LimitReader(resp.Body, 256<<20))
+	// Read limit+1 so an oversized body is an explicit error
+	// instead of a silently truncated database that may pass a
+	// lenient integrity check and then replace the good file.
+	n, err := io.Copy(f, io.LimitReader(resp.Body, geoMaxDownloadBytes+1))
 	if err != nil {
 		f.Close()
 		l.geoDownloadErrFunc(err)
 		return err
 	}
-	f.Close()
+	if n > geoMaxDownloadBytes {
+		f.Close()
+		err = fmt.Errorf("download %s: body exceeds %d bytes", url, geoMaxDownloadBytes)
+		l.geoDownloadErrFunc(err)
+		return err
+	}
+	// Flush + check Close: on a full disk the write error can
+	// surface only at Sync/Close, and ignoring it renamed a
+	// truncated file over the previous good database.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		l.geoDownloadErrFunc(err)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		l.geoDownloadErrFunc(err)
+		return err
+	}
 
 	err = checkFunc(f.Name())
 	if err != nil {

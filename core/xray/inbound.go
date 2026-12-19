@@ -55,8 +55,23 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 				To:   uint32(nodeInfo.Common.ServerPort),
 			}},
 	}
-	// Set Listen IP address
-	ipAddress := net.ParseAddress(option.ListenIP)
+	// Set Listen IP address. Validate first: xray's ParseAddress
+	// turns a non-IP string into a domain address with a nil IP,
+	// which the TCP listener treats as the wildcard — a typo'd
+	// ListenIP meant to pin 127.0.0.1 silently exposed the node
+	// on every interface. conf.normalizeIPs rejects these at
+	// config load; this guards programmatically built Options.
+	listenIP := strings.TrimSpace(option.ListenIP)
+	if len(listenIP) >= 2 && listenIP[0] == '[' && listenIP[len(listenIP)-1] == ']' {
+		listenIP = listenIP[1 : len(listenIP)-1]
+	}
+	if listenIP == "" {
+		listenIP = "0.0.0.0"
+	}
+	ipAddress := net.ParseAddress(listenIP)
+	if ipAddress.Family().IsDomain() {
+		return nil, fmt.Errorf("invalid ListenIP %q: must be an IP address", option.ListenIP)
+	}
 	in.ListenOn = &coreConf.Address{Address: ipAddress}
 	// Set SniffingConfig
 	sniffingConfig := &coreConf.SniffingConfig{

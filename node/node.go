@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 
@@ -93,14 +94,33 @@ func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
 }
 
 func (n *Node) Close() {
-	for _, c := range n.controllers {
+	// Close controllers concurrently (bounded): each Close can
+	// wait ~10s for an in-flight report plus ~10s for its final
+	// report against a dead panel, so closing sequentially made
+	// shutdown/reload take ~20s *per node* — with a handful of
+	// nodes that exceeds systemd's default 90s stop timeout and
+	// the process is SIGKILLed mid-report anyway. Controllers
+	// are independent (own panel client, limiter tag, core node
+	// tag; core DelNode implementations lock internally).
+	controllers := n.controllers
+	n.controllers = nil
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, c := range controllers {
 		if c == nil {
 			continue
 		}
-		if err := c.Close(); err != nil {
-			// Do not panic: remaining controllers still need to close.
-			log.WithError(err).Error("close node controller error")
-		}
+		wg.Add(1)
+		go func(c *Controller) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := c.Close(); err != nil {
+				// Do not panic: remaining controllers still
+				// need to close.
+				log.WithError(err).Error("close node controller error")
+			}
+		}(c)
 	}
-	n.controllers = nil
+	wg.Wait()
 }
