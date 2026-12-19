@@ -36,6 +36,15 @@ type Controller struct {
 	// execution may still be in its (lock-free) network phase, and
 	// two overlapping reports would drain/report concurrently.
 	reportMu sync.Mutex
+	// renewMu is the single-flight lock for renewCertTask: an ACME
+	// operation can take minutes, and overlapping executions (task
+	// restart, interval change) would race the cert files and the
+	// node reload. A second execution skips; the next daily run
+	// retries.
+	renewMu sync.Mutex
+	// newLego builds the ACME client for requestCert/renewCertTask;
+	// nil means NewLego. Tests inject a fake-backed Lego.
+	newLego func(*conf.CertConfig) (*Lego, error)
 	// reportWG counts report executions in flight. Close sets
 	// closed under mu, then waits on reportWG WITHOUT holding mu
 	// (a failing in-flight report needs mu to merge its snapshot

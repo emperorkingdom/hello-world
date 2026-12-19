@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/server"
@@ -66,20 +67,43 @@ func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, e
 	case "none", "":
 		return nil, fmt.Errorf("the CertMode cannot be none")
 	default:
-		var certs []tls.Certificate
-		cert, err := tls.LoadX509KeyPair(config.CertConfig.ExpandedCertFile(), config.CertConfig.ExpandedKeyFile())
+		certFile, keyFile := config.CertConfig.ExpandedCertFile(), config.CertConfig.ExpandedKeyFile()
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			return nil, err
 		}
-		certs = append(certs, cert)
+		reloader := &certReloader{certFile: certFile, keyFile: keyFile, lastGood: &cert}
 		return &server.TLSConfig{
-			Certificates: certs,
+			Certificates: []tls.Certificate{cert},
 			GetCertificate: func(tlsinfo *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				cert, err := tls.LoadX509KeyPair(config.CertConfig.ExpandedCertFile(), config.CertConfig.ExpandedKeyFile())
-				return &cert, err
+				return reloader.load(), nil
 			},
 		}, nil
 	}
+}
+
+// certReloader re-reads the cert/key pair per handshake so an ACME
+// renewal takes effect without a node reload, but falls back to the
+// last pair that loaded: during the two-file swap (new key renamed
+// in, new cert not yet) or if a renewal writes a corrupt pair, a
+// handshake must keep serving the old certificate instead of
+// failing until the files happen to match again.
+type certReloader struct {
+	certFile string
+	keyFile  string
+	mu       sync.Mutex
+	lastGood *tls.Certificate
+}
+
+func (r *certReloader) load() *tls.Certificate {
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		return r.lastGood
+	}
+	r.lastGood = &cert
+	return &cert
 }
 
 func (n *Hysteria2node) getQUICConfig(config *serverConfig) (*server.QUICConfig, error) {
@@ -160,12 +184,13 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 
 func (n *Hysteria2node) getBandwidthConfig(info *panel.NodeInfo) *server.BandwidthConfig {
 	band := &server.BandwidthConfig{}
-	if info.Hysteria2.UpMbps > 0 {
-		band.MaxTx = uint64(info.Hysteria2.UpMbps) * Megabyte / 8
+	// ClampMbps: an absurd panel value would overflow the uint64
+	// multiplication and wrap to a tiny/zero bandwidth cap.
+	if up := panel.ClampMbps(info.Hysteria2.UpMbps); up > 0 {
+		band.MaxTx = uint64(up) * Megabyte / 8
 	}
-	if info.Hysteria2.DownMbps > 0 {
-		band.MaxRx = uint64(info.Hysteria2.DownMbps) * Megabyte / 8
-
+	if down := panel.ClampMbps(info.Hysteria2.DownMbps); down > 0 {
+		band.MaxRx = uint64(down) * Megabyte / 8
 	}
 	return band
 }

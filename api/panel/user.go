@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"encoding/json/jsontext"
@@ -96,11 +97,13 @@ func drainAndClose(body io.ReadCloser) {
 // GetUserList will pull user from v2board
 func (c *Client) GetUserList() ([]UserInfo, error) {
 	const path = "/api/v1/server/UniProxy/user"
-	r, err := c.client.R().
-		SetHeader("If-None-Match", c.getUserEtag()).
+	req := c.client.R().
 		SetHeader("X-Response-Format", "msgpack").
-		SetDoNotParseResponse(true).
-		Get(path)
+		SetDoNotParseResponse(true)
+	if etag := c.getUserEtag(); etag != "" {
+		req.SetHeader("If-None-Match", etag)
+	}
+	r, err := req.Get(path)
 	if r == nil || r.RawResponse == nil {
 		if err != nil {
 			return nil, fmt.Errorf("request %s failed: %s", c.assembleURL(path), redactToken(err.Error()))
@@ -115,14 +118,14 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 	if r.StatusCode() == 304 {
 		return nil, nil
 	}
-	if r.StatusCode() >= 400 {
+	if code := r.StatusCode(); code < 200 || code >= 300 {
 		// DoNotParseResponse means checkResponse's r.Body() is
 		// always empty here; read a snippet from the raw body so
 		// the panel's error message is not lost. The deferred
 		// drain discards the rest for connection reuse.
 		snippet, _ := io.ReadAll(io.LimitReader(r.RawResponse.Body, 512))
 		return nil, fmt.Errorf("request %s failed: status %d: %s",
-			c.assembleURL(path), r.StatusCode(), string(snippet))
+			c.assembleURL(path), code, sanitizeSnippet(snippet))
 	}
 	// Users must start as an empty (non-nil) slice: a panel that
 	// returns zero users (everyone expired / over traffic) has to be
@@ -130,7 +133,10 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 	// returns (nil, nil). Returning nil here made the monitor keep
 	// the old user list forever, so expired users were never removed.
 	userlist := &UserListBody{Users: []UserInfo{}}
-	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
+	// Media types are case-insensitive; a panel/CDN sending
+	// "Application/X-Msgpack" previously fell into the JSON decoder
+	// and failed every user sync.
+	if strings.Contains(strings.ToLower(r.Header().Get("Content-Type")), "msgpack") {
 		users, err := decodeUsersMsgpack(r.RawResponse.Body)
 		if err != nil {
 			return nil, err
@@ -147,30 +153,54 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 	return sanitizeUsers(userlist.Users), nil
 }
 
+// maxDeviceLimit bounds a panel device_limit; anything larger is
+// indistinguishable from unlimited and only risks overflow in
+// downstream comparisons.
+const maxDeviceLimit = 1000000
+
 // sanitizeUsers drops rows that cannot be legitimate users: empty
 // or absurdly long UUIDs (a multi-MB "uuid" would be copied into
-// limiter/counter/core keys many times over) and duplicate UUIDs
+// limiter/counter/core keys many times over), duplicate UUIDs
 // (ambiguous UID/traffic mapping; cores and limiter disagreed on
-// which row won). Dropping the row keeps the rest of the list
-// syncing; the dropped user could not authenticate sanely anyway.
+// which row won), non-positive IDs (traffic/alive accounting is
+// keyed by UID; id 0/-1 rows pollute the push payload and collide
+// with each other) and duplicate IDs under different UUIDs (each
+// row gets its own device-limit budget, bypassing the limit, and
+// traffic attribution becomes ambiguous). Speed/device limits are
+// clamped so the limiter's Mbps->bytes multiplication cannot
+// overflow. Dropping the row keeps the rest of the list syncing;
+// the dropped user could not authenticate sanely anyway.
 func sanitizeUsers(users []UserInfo) []UserInfo {
-	seen := make(map[string]struct{}, len(users))
+	seenUUID := make(map[string]struct{}, len(users))
+	seenID := make(map[int]struct{}, len(users))
 	out := users[:0]
 	dropped := 0
 	for _, u := range users {
-		if u.Uuid == "" || len(u.Uuid) > 1024 {
+		if u.Id <= 0 || u.Uuid == "" || len(u.Uuid) > 1024 {
 			dropped++
 			continue
 		}
-		if _, dup := seen[u.Uuid]; dup {
+		if _, dup := seenUUID[u.Uuid]; dup {
 			dropped++
 			continue
 		}
-		seen[u.Uuid] = struct{}{}
+		if _, dup := seenID[u.Id]; dup {
+			dropped++
+			continue
+		}
+		seenUUID[u.Uuid] = struct{}{}
+		seenID[u.Id] = struct{}{}
+		u.SpeedLimit = ClampMbps(u.SpeedLimit)
+		switch {
+		case u.DeviceLimit < 0:
+			u.DeviceLimit = 0
+		case u.DeviceLimit > maxDeviceLimit:
+			u.DeviceLimit = maxDeviceLimit
+		}
 		out = append(out, u)
 	}
 	if dropped > 0 {
-		log.Warnf("panel user list: dropped %d rows with empty/oversized/duplicate uuid", dropped)
+		log.Warnf("panel user list: dropped %d rows with invalid/duplicate id or uuid", dropped)
 	}
 	return out
 }
@@ -229,8 +259,14 @@ func decodeUsersMsgpackMap(dec *msgpack.Decoder, depth int) (users []UserInfo, f
 				return nil, false, fmt.Errorf("decode user list error: %w", err)
 			}
 			if m == -1 { // "users": null means empty, as in JSON
-				users, found = []UserInfo{}, true
-				continue
+				// Return at the first "users" key, matching the
+				// streaming JSON decoder, which cannot unread
+				// past it: a duplicate "users" (or a later "data"
+				// wrapper) used to override the first list here
+				// while JSON kept the first, so the same panel
+				// payload synced different users depending on
+				// the response format.
+				return []UserInfo{}, true, nil
 			}
 			if m < 0 || m > maxUsers {
 				return nil, false, fmt.Errorf("decode user list error: invalid user count %d", m)
@@ -241,13 +277,13 @@ func decodeUsersMsgpackMap(dec *msgpack.Decoder, depth int) (users []UserInfo, f
 			}
 			users = make([]UserInfo, 0, capHint)
 			for j := 0; j < m; j++ {
-				var u UserInfo
-				if err := dec.Decode(&u); err != nil {
-					return nil, false, fmt.Errorf("decode user list error: %w", err)
+				u, err := decodeUserMsgpack(dec)
+				if err != nil {
+					return nil, false, err
 				}
 				users = append(users, u)
 			}
-			found = true
+			return users, true, nil
 		case "data":
 			// Some panels wrap the payload, as handled for JSON.
 			code, err := dec.PeekCode()
@@ -274,6 +310,93 @@ func decodeUsersMsgpackMap(dec *msgpack.Decoder, depth int) (users []UserInfo, f
 		}
 	}
 	return users, found, nil
+}
+
+// decodeUserMsgpack decodes one user element manually instead of
+// dec.Decode(&UserInfo) so the msgpack path matches the JSON path
+// on malformed rows (verified by the equivalence tests):
+//   - a uint64 above MaxInt64 in id/speed_limit/device_limit wraps
+//     to a negative int in the library's DecodeInt64 (id 2^64-1
+//     became UID -1, whose traffic/alive accounting then collides
+//     with nobody), while JSON rejects it as out of range;
+//   - a duplicate key inside the user object is an error in
+//     encoding/json/v2 but last-wins in the library struct decoder.
+//
+// Null elements and null fields decode as zero values, float or
+// string numbers are errors, and unknown fields are skipped, all
+// as in JSON. The key cap mirrors the top-level map cap; a real
+// user row has four keys.
+func decodeUserMsgpack(dec *msgpack.Decoder) (UserInfo, error) {
+	var u UserInfo
+	n, err := dec.DecodeMapLen()
+	if err != nil {
+		return u, fmt.Errorf("decode user list error: %w", err)
+	}
+	if n == -1 { // null element: zero user, dropped by sanitizeUsers
+		return u, nil
+	}
+	if n < 0 || n > 1024 {
+		return u, fmt.Errorf("decode user list error: invalid user map size %d", n)
+	}
+	seen := make(map[string]struct{}, min(n, 16))
+	for i := 0; i < n; i++ {
+		key, err := dec.DecodeString()
+		if err != nil {
+			return u, fmt.Errorf("decode user list error: %w", err)
+		}
+		if _, dup := seen[key]; dup {
+			return u, fmt.Errorf("decode user list error: duplicate user field %q", key)
+		}
+		seen[key] = struct{}{}
+		switch key {
+		case "id":
+			u.Id, err = decodeMsgpackIntField(dec)
+		case "speed_limit":
+			u.SpeedLimit, err = decodeMsgpackIntField(dec)
+		case "device_limit":
+			u.DeviceLimit, err = decodeMsgpackIntField(dec)
+		case "uuid":
+			u.Uuid, err = dec.DecodeString()
+			if err != nil {
+				err = fmt.Errorf("decode user list error: %w", err)
+			}
+		default:
+			err = dec.Skip()
+			if err != nil {
+				err = fmt.Errorf("decode user list error: %w", err)
+			}
+		}
+		if err != nil {
+			return u, err
+		}
+	}
+	return u, nil
+}
+
+// decodeMsgpackIntField decodes an int field, rejecting uint64
+// values that do not fit in an int64 instead of wrapping them
+// negative. Null decodes as 0 and floats/strings/bools are
+// errors, matching the JSON path.
+func decodeMsgpackIntField(dec *msgpack.Decoder) (int, error) {
+	code, err := dec.PeekCode()
+	if err != nil {
+		return 0, fmt.Errorf("decode user list error: %w", err)
+	}
+	if code == 0xcf { // uint64: the only encoding that can overflow int64
+		v, err := dec.DecodeUint64()
+		if err != nil {
+			return 0, fmt.Errorf("decode user list error: %w", err)
+		}
+		if v > math.MaxInt64 {
+			return 0, fmt.Errorf("decode user list error: integer %d out of range", v)
+		}
+		return int(v), nil
+	}
+	v, err := dec.DecodeInt64()
+	if err != nil {
+		return 0, fmt.Errorf("decode user list error: %w", err)
+	}
+	return int(v), nil
 }
 
 // validateMsgpackDepth iteratively walks the first msgpack value in
@@ -341,7 +464,7 @@ func validateMsgpackDepth(data []byte, maxDepth int) error {
 			case 0xc6, 0xdb: // bin32, str32
 				var v uint32
 				if v, err = readLen(4); err == nil {
-					skip = int64ToSkip(v)
+					skip = int64ToSkip(uint64(v))
 				}
 			case 0xc7: // ext8: len + type byte
 				var v uint32
@@ -356,7 +479,10 @@ func validateMsgpackDepth(data []byte, maxDepth int) error {
 			case 0xc9: // ext32
 				var v uint32
 				if v, err = readLen(4); err == nil {
-					skip = int64ToSkip(v + 1)
+					// Widen before +1 (type byte): in uint32,
+					// v == 0xffffffff wrapped to a skip of 0 and
+					// the truncated value passed validation.
+					skip = int64ToSkip(uint64(v) + 1)
 				}
 			case 0xca, 0xce, 0xd2: // float32, uint32, int32
 				skip = 4
@@ -423,8 +549,8 @@ func validateMsgpackDepth(data []byte, maxDepth int) error {
 // int64ToSkip converts a claimed payload length to a skip count,
 // saturating so the bounds check rejects it instead of overflowing
 // int on 32-bit platforms.
-func int64ToSkip(v uint32) int {
-	if uint64(v) > uint64(maxUserListBytes) {
+func int64ToSkip(v uint64) int {
+	if v > uint64(maxUserListBytes) {
 		return maxUserListBytes + 1
 	}
 	return int(v)
@@ -560,11 +686,22 @@ func (c *Client) GetUserAlive() (map[int]int, error) {
 		// (nil is reserved for "fetch failed, keep old data").
 		alive.Alive = map[int]int{}
 	}
+	if len(alive.Alive) > maxUsers {
+		// The 32MB body cap still allows ~1M+ entries; retaining a
+		// map far larger than any user list is pure memory pressure.
+		// Error (not truncation) so callers keep the previous map.
+		return nil, fmt.Errorf("alive list too large: %d entries", len(alive.Alive))
+	}
 	for uid, n := range alive.Alive {
-		if n < 0 {
+		switch {
+		case uid <= 0:
+			delete(alive.Alive, uid)
+		case n < 0:
 			// A negative alive count would silently disable the
 			// cross-node device limit for that user.
 			alive.Alive[uid] = 0
+		case n > maxDeviceLimit:
+			alive.Alive[uid] = maxDeviceLimit
 		}
 	}
 	c.AliveMap = alive
@@ -577,20 +714,56 @@ type UserTraffic struct {
 	Download int64
 }
 
+// marshalUserTraffic builds the push payload {"<uid>":[up,down],...}
+// by hand: encoding/json on map[int][]int64 allocates a slice per
+// user plus a string key per entry and sorts the keys, on every
+// push cycle for every active user. Key order in a JSON object is
+// not meaningful to the panel. Negative counters (overflowed or
+// corrupted upstream) are clamped to 0 instead of being reported
+// as negative traffic, and accumulation saturates instead of
+// wrapping.
+func marshalUserTraffic(userTraffic []UserTraffic) []byte {
+	data := make(map[int][2]int64, len(userTraffic))
+	for i := range userTraffic {
+		t := userTraffic[i]
+		if t.UID <= 0 {
+			continue
+		}
+		e := data[t.UID]
+		e[0] = saturatingAdd(e[0], max(t.Upload, 0))
+		e[1] = saturatingAdd(e[1], max(t.Download, 0))
+		data[t.UID] = e
+	}
+	buf := make([]byte, 0, 2+len(data)*24)
+	buf = append(buf, '{')
+	first := true
+	for uid, e := range data {
+		if !first {
+			buf = append(buf, ',')
+		}
+		first = false
+		buf = append(buf, '"')
+		buf = strconv.AppendInt(buf, int64(uid), 10)
+		buf = append(buf, '"', ':', '[')
+		buf = strconv.AppendInt(buf, e[0], 10)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, e[1], 10)
+		buf = append(buf, ']')
+	}
+	buf = append(buf, '}')
+	return buf
+}
+
+func saturatingAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
 // ReportUserTraffic reports the user traffic
 func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
-	data := make(map[int][]int64, len(userTraffic))
-	for i := range userTraffic {
-		// Accumulate instead of overwriting: if a UID ever appears
-		// twice (duplicate panel rows), overwriting silently drops
-		// one entry's traffic.
-		if e, ok := data[userTraffic[i].UID]; ok {
-			e[0] += userTraffic[i].Upload
-			e[1] += userTraffic[i].Download
-		} else {
-			data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
-		}
-	}
+	data := marshalUserTraffic(userTraffic)
 	const path = "/api/v1/server/UniProxy/push"
 	// The push endpoint has no idempotency key: resty's automatic
 	// retry would re-send the same traffic if the panel processed

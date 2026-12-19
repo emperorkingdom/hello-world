@@ -33,8 +33,29 @@ func (c *CertConfig) ExpandPath(p string) string {
 	if c == nil {
 		return p
 	}
-	r := strings.NewReplacer("{domain}", c.CertDomain, "{email}", c.Email)
+	r := strings.NewReplacer(
+		"{domain}", sanitizePlaceholderValue(c.CertDomain),
+		"{email}", sanitizePlaceholderValue(c.Email))
 	return r.Replace(p)
+}
+
+// sanitizePlaceholderValue keeps a substituted domain/email from
+// changing the shape of the path the operator wrote: separators,
+// NUL and leftover placeholders in the value itself (CertDomain
+// "{email}", Email "../../x") must not relocate the cert/key file
+// or survive expansion. Legitimate domains/emails contain none of
+// these, so normal configs are unchanged.
+func sanitizePlaceholderValue(v string) string {
+	for strings.Contains(v, "{domain}") || strings.Contains(v, "{email}") {
+		v = strings.ReplaceAll(v, "{domain}", "")
+		v = strings.ReplaceAll(v, "{email}", "")
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == '\x00' {
+			return '_'
+		}
+		return r
+	}, v)
 }
 
 func (c *CertConfig) ExpandedCertFile() string {

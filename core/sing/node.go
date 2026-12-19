@@ -115,7 +115,7 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			Enabled:    true,
 			ShortID:    []string{v.TlsSettings.ShortId},
 			PrivateKey: v.TlsSettings.PrivateKey,
-			Xver:       uint8(v.TlsSettings.Xver),
+			Xver:       uint8(min(v.TlsSettings.Xver, 255)), // panel uint64 must not wrap
 			Handshake: option.InboundRealityHandshakeOptions{
 				ServerOptions: option.ServerOptions{
 					Server:     dest,
@@ -184,6 +184,11 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				ed, _ = strconv.Atoi(u.Query().Get("ed"))
 				if ed < 0 {
 					ed = 0
+				}
+				if ed > 1<<20 {
+					// uint32(ed) below would wrap for ed > 2^32;
+					// 1MiB early data is already far beyond use.
+					ed = 1 << 20
 				}
 				headers = make(map[string]badoption.Listable[string], len(network.Headers))
 				for k, v := range network.Headers {
@@ -303,6 +308,11 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 				if ed < 0 {
 					ed = 0
 				}
+				if ed > 1<<20 {
+					// uint32(ed) below would wrap for ed > 2^32;
+					// 1MiB early data is already far beyond use.
+					ed = 1 << 20
+				}
 				headers = make(map[string]badoption.Listable[string], len(network.Headers))
 				for k, v := range network.Headers {
 					headers[k] = badoption.Listable[string]{
@@ -380,8 +390,8 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		in.Type = "hysteria"
 		in.Options = &option.HysteriaInboundOptions{
 			ListenOptions: listen,
-			UpMbps:        info.Hysteria.UpMbps,
-			DownMbps:      info.Hysteria.DownMbps,
+			UpMbps:        panel.ClampMbps(info.Hysteria.UpMbps),
+			DownMbps:      panel.ClampMbps(info.Hysteria.DownMbps),
 			Obfs:          info.Hysteria.Obfs,
 			InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
 				TLS: &tls,
@@ -403,8 +413,8 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		}
 		in.Options = &option.Hysteria2InboundOptions{
 			ListenOptions:         listen,
-			UpMbps:                info.Hysteria2.UpMbps,
-			DownMbps:              info.Hysteria2.DownMbps,
+			UpMbps:                panel.ClampMbps(info.Hysteria2.UpMbps),
+			DownMbps:              panel.ClampMbps(info.Hysteria2.DownMbps),
 			IgnoreClientBandwidth: info.Hysteria2.Ignore_Client_Bandwidth,
 			Obfs:                  obfs,
 			InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{

@@ -117,7 +117,11 @@ func (c *Controller) ensureRenewCertTask(node *panel.NodeInfo) {
 		return
 	}
 	switch c.CertConfig.CertMode {
-	case "none", "", "file", "self":
+	case "dns", "http":
+	default:
+		// none/""/file/self need no ACME renewal; an unknown mode
+		// is a config error requestCert already rejects, and must
+		// not start a daily task that fails forever.
 		return
 	}
 	c.renewCertPeriodic = &task.Task{

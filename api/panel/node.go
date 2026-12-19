@@ -2,7 +2,6 @@ package panel
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -151,27 +150,66 @@ type Rules struct {
 	Protocol []string
 }
 
+// Bounds on panel-supplied collections. The 32MB response-body cap
+// alone does not bound expansion: one route whose match string is
+// "a,a,a,..." splits into ~16M strings (~400MB) before the
+// limiter's own rule cap ever runs. Reject the whole node update
+// instead (the old node keeps running) rather than truncating
+// audit rules silently.
+const (
+	maxAuditRules    = 10000 // matches limiter's cap
+	maxDNSDomains    = 10000
+	maxDNSJsonBytes  = 1 << 20
+	maxPaddingScheme = 1024
+	maxNetworkSetLen = 1 << 20
+)
+
+// MaxMbps bounds panel bandwidth values: cores multiply Mbps by
+// ~1e6 into uint64 byte rates, so an absurd panel value (or a
+// negative one cast to uint64) would wrap. 1e6 Mbps = 1 Tbps.
+const MaxMbps = 1000000
+
+func ClampMbps(mbps int) int {
+	switch {
+	case mbps < 0:
+		return 0
+	case mbps > MaxMbps:
+		return MaxMbps
+	default:
+		return mbps
+	}
+}
+
 func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	const path = "/api/v1/server/UniProxy/config"
-	r, err := c.client.
-		R().
-		SetHeader("If-None-Match", c.getNodeEtag()).
-		ForceContentType("application/json").
-		Get(path)
+	req := c.client.R().ForceContentType("application/json")
+	if etag := c.getNodeEtag(); etag != "" {
+		// An empty If-None-Match header is not the same as no
+		// header for some panels/CDNs; only send a real etag.
+		req.SetHeader("If-None-Match", etag)
+	}
+	r, err := req.Get(path)
 
 	if r == nil {
 		return nil, fmt.Errorf("received nil response")
 	}
-	if r.StatusCode() == 304 {
+	if err == nil && r.StatusCode() == 304 {
 		return nil, nil
 	}
 	if err = c.checkResponse(r, path, err); err != nil {
 		return nil, err
 	}
-	hash := sha256.Sum256(r.Body())
-	newBodyHash := hex.EncodeToString(hash[:])
+	newBodyHash := sha256.Sum256(r.Body())
+	newEtag := r.Header().Get("ETag")
 	c.etagMu.Lock()
 	sameBody := c.responseBodyHash == newBodyHash
+	if sameBody {
+		// Body unchanged but the panel rotated its etag (e.g. a
+		// timestamp-based etag): adopt the new etag or every later
+		// poll re-downloads the full config forever, since the
+		// stale If-None-Match never matches again.
+		c.nodeEtag = newEtag
+	}
 	c.etagMu.Unlock()
 	if sameBody {
 		return nil, nil
@@ -179,7 +217,6 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	// Do not commit etag/hash yet: if parsing below fails, the next
 	// poll must fetch the same change again instead of seeing 304 /
 	// same hash and losing the node update forever.
-	newEtag := r.Header().Get("ETag")
 	node = &NodeInfo{
 		Id:   c.NodeId,
 		Type: c.NodeType,
@@ -273,15 +310,43 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	if cm.ServerPort < 1 || cm.ServerPort > 65535 {
 		return nil, fmt.Errorf("invalid server_port %d from panel", cm.ServerPort)
 	}
+	// Normalize per-protocol scalars/collections the cores cast or
+	// iterate without bounds of their own.
+	if node.Hysteria != nil {
+		node.Hysteria.UpMbps = ClampMbps(node.Hysteria.UpMbps)
+		node.Hysteria.DownMbps = ClampMbps(node.Hysteria.DownMbps)
+	}
+	if node.Hysteria2 != nil {
+		node.Hysteria2.UpMbps = ClampMbps(node.Hysteria2.UpMbps)
+		node.Hysteria2.DownMbps = ClampMbps(node.Hysteria2.DownMbps)
+	}
+	if node.AnyTls != nil && len(node.AnyTls.PaddingScheme) > maxPaddingScheme {
+		return nil, fmt.Errorf("padding_scheme too large: %d entries", len(node.AnyTls.PaddingScheme))
+	}
+	if node.VAllss != nil && len(node.VAllss.NetworkSettings) > maxNetworkSetLen {
+		return nil, fmt.Errorf("network_settings too large: %d bytes", len(node.VAllss.NetworkSettings))
+	}
+	if node.Trojan != nil && len(node.Trojan.NetworkSettings) > maxNetworkSetLen {
+		return nil, fmt.Errorf("network_settings too large: %d bytes", len(node.Trojan.NetworkSettings))
+	}
 	// parse rules and dns
+	dnsDomains := 0
 	for i := range cm.Routes {
 		var matchs []string
 		switch m := cm.Routes[i].Match.(type) {
 		case string:
+			// Count before splitting: Split on a multi-MB
+			// comma string allocates the full slice first.
+			if strings.Count(m, ",")+1 > maxAuditRules+maxDNSDomains {
+				return nil, fmt.Errorf("route match list too large")
+			}
 			matchs = strings.Split(m, ",")
 		case []string:
 			matchs = m
 		case []interface{}:
+			if len(m) > maxAuditRules+maxDNSDomains {
+				return nil, fmt.Errorf("route match list too large: %d", len(m))
+			}
 			for _, v := range m {
 				if s, ok := v.(string); ok {
 					matchs = append(matchs, s)
@@ -297,24 +362,37 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		case "block":
 			for _, v := range matchs {
 				if strings.HasPrefix(v, "protocol:") {
-					// protocol
+					if len(node.Rules.Protocol) >= maxAuditRules {
+						return nil, fmt.Errorf("too many protocol audit rules (max %d)", maxAuditRules)
+					}
 					node.Rules.Protocol = append(node.Rules.Protocol, strings.TrimPrefix(v, "protocol:"))
 				} else {
-					// domain
+					if len(node.Rules.Regexp) >= maxAuditRules {
+						return nil, fmt.Errorf("too many domain audit rules (max %d)", maxAuditRules)
+					}
 					node.Rules.Regexp = append(node.Rules.Regexp, strings.TrimPrefix(v, "regexp:"))
 				}
 			}
 		case "dns":
-			var domains []string
-			domains = append(domains, matchs...)
 			if matchs[0] != "main" {
+				dnsDomains += len(matchs)
+				if dnsDomains > maxDNSDomains {
+					return nil, fmt.Errorf("too many dns route domains (max %d)", maxDNSDomains)
+				}
+				domains := append([]string(nil), matchs...)
 				node.RawDNS.DNSMap[strconv.Itoa(i)] = map[string]interface{}{
 					"address": cm.Routes[i].ActionValue,
 					"domains": domains,
 				}
 			} else {
-				dns := []byte(strings.Join(matchs[1:], ""))
-				node.RawDNS.DNSJson = dns
+				total := 0
+				for _, s := range matchs[1:] {
+					total += len(s)
+					if total > maxDNSJsonBytes {
+						return nil, fmt.Errorf("dns route json too large (max %d bytes)", maxDNSJsonBytes)
+					}
+				}
+				node.RawDNS.DNSJson = []byte(strings.Join(matchs[1:], ""))
 			}
 		default:
 			log.Warnf("panel route action %q not supported, ignored", cm.Routes[i].Action)

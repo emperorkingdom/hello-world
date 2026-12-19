@@ -39,6 +39,9 @@ const (
 )
 
 func (l *Limiter) UpdateRule(rule *panel.Rules) error {
+	if rule == nil {
+		return fmt.Errorf("nil audit rules")
+	}
 	if len(rule.Regexp) > maxDomainRules || len(rule.Protocol) > maxDomainRules {
 		return fmt.Errorf("too many audit rules: %d domain, %d protocol (max %d)",
 			len(rule.Regexp), len(rule.Protocol), maxDomainRules)

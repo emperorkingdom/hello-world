@@ -3,6 +3,7 @@ package node
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -11,18 +12,30 @@ import (
 	"time"
 
 	"github.com/emperorkingdom/hello-world/common/file"
+	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	log "github.com/sirupsen/logrus"
 )
 
+func (c *Controller) lego() (*Lego, error) {
+	if c.newLego != nil {
+		return c.newLego(c.CertConfig)
+	}
+	return NewLego(c.CertConfig)
+}
+
 func (c *Controller) renewCertTask() error {
+	if !c.renewMu.TryLock() {
+		return nil
+	}
+	defer c.renewMu.Unlock()
 	c.mu.Lock()
 	tag := c.tag
 	c.mu.Unlock()
 	if c.CertConfig == nil {
 		return nil
 	}
-	l, err := NewLego(c.CertConfig)
+	l, err := c.lego()
 	if err != nil {
 		log.WithField("tag", tag).Error("new lego error: ", err)
 		return nil
@@ -75,6 +88,10 @@ func (c *Controller) requestCert() error {
 		// "CertConfig": null in the config file.
 		return fmt.Errorf("the CertConfig is not vail")
 	}
+	if c.CertConfig.ExpandedCertFile() != "" &&
+		c.CertConfig.ExpandedCertFile() == c.CertConfig.ExpandedKeyFile() {
+		return fmt.Errorf("cert file and key file are the same path: %s", c.CertConfig.ExpandedCertFile())
+	}
 	switch c.CertConfig.CertMode {
 	case "":
 		// requestCert is only called for Security==Tls nodes, so
@@ -93,10 +110,19 @@ func (c *Controller) requestCert() error {
 		if c.CertConfig.CertFile == "" || c.CertConfig.KeyFile == "" {
 			return fmt.Errorf("cert file path or key file path not exist")
 		}
-		if file.IsExist(c.CertConfig.ExpandedCertFile()) && file.IsExist(c.CertConfig.ExpandedKeyFile()) {
+		if certPairLoadable(c.CertConfig) {
+			// Loadable (even if expired or for another domain):
+			// start now and let the daily renewal task, which
+			// runs immediately, replace it and reload. Blocking
+			// startup on ACME reachability would take a node
+			// that skip-verify clients can still use fully down.
 			return nil
 		}
-		l, err := NewLego(c.CertConfig)
+		// Missing or corrupt/mismatched pair: AddNode would fail
+		// and the renewal task would never start, so obtain a
+		// fresh certificate synchronously. This is the only
+		// recovery path for on-disk corruption at startup.
+		l, err := c.lego()
 		if err != nil {
 			return fmt.Errorf("create lego object error: %s", err)
 		}
@@ -108,7 +134,7 @@ func (c *Controller) requestCert() error {
 		if c.CertConfig.CertFile == "" || c.CertConfig.KeyFile == "" {
 			return fmt.Errorf("cert file path or key file path not exist")
 		}
-		if file.IsExist(c.CertConfig.ExpandedCertFile()) && file.IsExist(c.CertConfig.ExpandedKeyFile()) {
+		if certPairLoadable(c.CertConfig) {
 			return nil
 		}
 		err := generateSelfSslCertificate(
@@ -122,6 +148,18 @@ func (c *Controller) requestCert() error {
 		return fmt.Errorf("unsupported certmode: %s", c.CertConfig.CertMode)
 	}
 	return nil
+}
+
+// certPairLoadable reports whether the configured cert/key files
+// exist and form a usable pair. Existence alone is not enough: a
+// truncated or mismatched pair passes IsExist and then fails
+// AddNode, before any renewal task exists to heal it.
+func certPairLoadable(cfg *conf.CertConfig) bool {
+	if !file.IsExist(cfg.ExpandedCertFile()) || !file.IsExist(cfg.ExpandedKeyFile()) {
+		return false
+	}
+	_, err := tls.LoadX509KeyPair(cfg.ExpandedCertFile(), cfg.ExpandedKeyFile())
+	return err == nil
 }
 
 func generateSelfSslCertificate(domain, certPath, keyPath string) error {

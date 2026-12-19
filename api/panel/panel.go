@@ -33,7 +33,7 @@ type Client struct {
 	etagMu           sync.Mutex
 	nodeEtag         string
 	userEtag         string
-	responseBodyHash string
+	responseBodyHash [32]byte // sha256 of last applied node config body
 	UserList         *UserListBody
 	AliveMap         *AliveMap
 }
@@ -42,9 +42,15 @@ func New(c *conf.ApiConfig) (*Client, error) {
 	// Validate up front: a scheme-less ApiHost or a malformed
 	// ApiSendIP otherwise fails (or silently binds the wildcard
 	// address, since ParseIP returns nil) on every request.
+	c.APIHost = strings.TrimSuffix(strings.TrimSpace(c.APIHost), "/")
 	if u, err := url.Parse(c.APIHost); err != nil ||
 		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid ApiHost %q: must be http(s)://host", c.APIHost)
+	} else if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		// Credentials/query in ApiHost would leak into the node tag
+		// (built from ApiHost, logged on every cycle) and break the
+		// request paths resty joins onto the base URL.
+		return nil, fmt.Errorf("invalid ApiHost %q: must not contain credentials, query or fragment", c.APIHost)
 	}
 	if c.NodeID <= 0 {
 		// A missing/typo'd NodeID otherwise polls the panel forever
@@ -109,7 +115,7 @@ func New(c *conf.ApiConfig) (*Client, error) {
 	})
 	client.SetBaseURL(c.APIHost)
 	// Check node type
-	c.NodeType = strings.ToLower(c.NodeType)
+	c.NodeType = strings.ToLower(strings.TrimSpace(c.NodeType))
 	switch c.NodeType {
 	case "v2ray":
 		c.NodeType = "vmess"
@@ -148,7 +154,7 @@ func New(c *conf.ApiConfig) (*Client, error) {
 func (c *Client) ResetNodeEtag() {
 	c.etagMu.Lock()
 	c.nodeEtag = ""
-	c.responseBodyHash = ""
+	c.responseBodyHash = [32]byte{}
 	c.etagMu.Unlock()
 }
 
