@@ -2,6 +2,7 @@ package conf
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -10,8 +11,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// Watch reloads the config when the config file (or a DNS file)
-// changes. Parent directories are watched instead of the files
+// Watch invokes reload (debounced) when the config file (or a DNS
+// file) changes; loading the new config is the callback's job, so
+// the file watcher and SIGHUP share one serialized reload path in
+// cmd/server. Parent directories are watched instead of the files
 // themselves so atomic-rename edits (vim, sed -i, config management)
 // keep being detected after the first replace; events for other
 // files in those directories are ignored.
@@ -39,14 +42,68 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 		targets[abs] = true
 		dirs[filepath.Dir(abs)] = true
 	}
+	// dirState tracks each watched directory's identity so a
+	// directory that is deleted and recreated (or replaced by a
+	// rename, e.g. config-management swapping /etc/V2bX) is
+	// detected: fsnotify keeps watching the old inode, so without
+	// re-adding, every later edit would be silently missed.
+	type dirState struct {
+		info os.FileInfo // nil while missing/unwatched
+	}
+	states := make(map[string]*dirState, len(dirs))
 	for dir := range dirs {
-		if err := watcher.Add(dir); err != nil {
-			watcher.Close()
-			return fmt.Errorf("watch dir error: %s", err)
+		st := &dirState{}
+		states[dir] = st
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			if err := watcher.Add(dir); err != nil {
+				watcher.Close()
+				return fmt.Errorf("watch dir error: %s", err)
+			}
+			st.info = info
+		} else {
+			// Optional DNS file in a not-yet-created directory:
+			// the ticker below adds it when it appears instead
+			// of failing startup.
+			log.WithField("dir", dir).Warn("watch dir does not exist yet, will retry")
 		}
 	}
 	go func() {
 		defer watcher.Close()
+		// recheckDirs re-adds directories that vanished or were
+		// replaced since the last check. It reports whether any
+		// directory was (re)added, meaning changes may have been
+		// missed while unwatched and a reload should be scheduled.
+		recheckDirs := func() bool {
+			changed := false
+			for dir, st := range states {
+				info, err := os.Stat(dir)
+				if err != nil || !info.IsDir() {
+					if st.info != nil {
+						_ = watcher.Remove(dir)
+						st.info = nil
+						log.WithField("dir", dir).Warn("watch dir removed, will re-add when it returns")
+					}
+					continue
+				}
+				if st.info != nil && os.SameFile(st.info, info) {
+					continue
+				}
+				// New or replaced directory: drop any stale watch
+				// on the old inode, then watch the current one.
+				_ = watcher.Remove(dir)
+				if err := watcher.Add(dir); err != nil {
+					log.WithField("err", err).Error("re-add watch dir failed")
+					st.info = nil
+					continue
+				}
+				st.info = info
+				changed = true
+				log.WithField("dir", dir).Info("watch dir (re)added")
+			}
+			return changed
+		}
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
 		var timer *time.Timer
 		var timerCh <-chan time.Time
 		schedule := func() {
@@ -65,6 +122,10 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 		}
 		for {
 			select {
+			case <-ticker.C:
+				if recheckDirs() {
+					schedule()
+				}
 			case e, ok := <-watcher.Events:
 				if !ok {
 					return
@@ -84,16 +145,7 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 			case <-timerCh:
 				timerCh = nil
 				log.Info("config file changed, reloading...")
-				// Load into a temp first: a broken config must
-				// not wipe the running config or trigger reload.
-				nc := New()
-				if err := nc.LoadFromPath(filePath); err != nil {
-					log.WithField("err", err).Error("reload config error, keep old config")
-					continue
-				}
-				*p = *nc
 				reload()
-				log.Info("reload config success")
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					return

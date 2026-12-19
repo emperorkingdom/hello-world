@@ -473,11 +473,8 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	if info == nil {
 		return fmt.Errorf("sing core: node %q has no node info", tag)
 	}
-	if config.SendIP != "" {
-		// SendIP only pins the xray freedom outbound; sing has no
-		// per-node source-IP wiring here. Warn instead of letting
-		// the operator believe egress is pinned to that address.
-		b.logFactory.NewLogger("v2bx").Warn("SendIP ignored on sing core for node ", tag)
+	if err := b.applySendIP(tag, config.SendIP); err != nil {
+		return err
 	}
 	if len(info.RawDNS.DNSJson) != 0 || len(info.RawDNS.DNSMap) != 0 {
 		// sing DNS is fixed at box creation; panel DNS routes
@@ -505,6 +502,7 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		)
 		if err != nil {
 			if !strings.Contains(err.Error(), "duplicate inbound tag") {
+				b.clearSendIP(tag)
 				return fmt.Errorf("add inbound error: %s", err)
 			}
 		}
@@ -545,9 +543,71 @@ func (b *Sing) DelNode(tag string) error {
 	}
 	delete(b.nodeReportMinTrafficBytes, tag)
 	b.users.mapLock.Unlock()
+	b.clearSendIP(tag)
 	b.hookServer.counter.Delete(tag)
 	if err != nil {
 		return fmt.Errorf("delete inbound error: %s", err)
 	}
 	return nil
+}
+
+// applySendIP pins this node's egress to config.SendIP via a
+// per-node direct outbound with inet4/6_bind_address, routed by
+// the fork's inbound->outbound pinning. Previously SendIP was
+// warn-ignored on sing, so egress silently used the default
+// source address. "origin"/"srcip" (xray sendThrough values
+// meaning the client's own address) cannot be bound locally and
+// are rejected instead of silently unpinned.
+func (b *Sing) applySendIP(tag string, sendIP string) error {
+	if sendIP == "" {
+		b.clearSendIP(tag)
+		return nil
+	}
+	if sendIP == "origin" || sendIP == "srcip" {
+		return fmt.Errorf("sing core: SendIP %q is not supported (use a local IP address)", sendIP)
+	}
+	addr, err := netip.ParseAddr(sendIP)
+	if err != nil {
+		return fmt.Errorf("sing core: invalid SendIP %q", sendIP)
+	}
+	b.users.mapLock.Lock()
+	current := b.sendIPOutbounds[tag]
+	b.users.mapLock.Unlock()
+	outTag := "v2bx-sendip-" + tag
+	if current == sendIP {
+		if _, found := b.box.Outbound().Outbound(outTag); found {
+			b.box.Router().SetInboundOutbound(tag, outTag)
+			return nil
+		}
+	}
+	// Changed or missing: replace the outbound.
+	b.clearSendIP(tag)
+	opts := &option.DirectOutboundOptions{}
+	bind := badoption.Addr(addr)
+	if addr.Is4() {
+		opts.Inet4BindAddress = &bind
+	} else {
+		opts.Inet6BindAddress = &bind
+	}
+	if err := b.box.Outbound().Create(b.ctx, b.box.Router(),
+		b.logFactory.NewLogger(F.ToString("outbound/direct[", outTag, "]")),
+		outTag, "direct", opts); err != nil {
+		return fmt.Errorf("sing core: create SendIP outbound error: %s", err)
+	}
+	b.users.mapLock.Lock()
+	b.sendIPOutbounds[tag] = sendIP
+	b.users.mapLock.Unlock()
+	b.box.Router().SetInboundOutbound(tag, outTag)
+	return nil
+}
+
+func (b *Sing) clearSendIP(tag string) {
+	b.box.Router().SetInboundOutbound(tag, "")
+	b.users.mapLock.Lock()
+	_, tracked := b.sendIPOutbounds[tag]
+	delete(b.sendIPOutbounds, tag)
+	b.users.mapLock.Unlock()
+	if tracked {
+		_ = b.box.Outbound().Remove("v2bx-sendip-" + tag)
+	}
 }

@@ -11,10 +11,16 @@ import (
 )
 
 type Options struct {
-	Context        context.Context
-	Options        option.LogOptions
-	Observable     bool
-	DefaultWriter  io.Writer
+	Context       context.Context
+	Options       option.LogOptions
+	Observable    bool
+	DefaultWriter io.Writer
+	// Writer, when non-nil, receives file-mode log output instead
+	// of opening Options.Output as a file (for v2bx: a rotating
+	// writer so the sing log cannot grow without bound).
+	// Formatter semantics stay file-mode: no colors, timestamp
+	// only when Options.Timestamp is set.
+	Writer         io.Writer
 	BaseTime       time.Time
 	PlatformWriter PlatformWriter
 }
@@ -40,8 +46,16 @@ func New(options Options) (Factory, error) {
 	case "stdout":
 		logWriter = os.Stdout
 	default:
-		logWriter = io.Discard
-		logFilePath = logOptions.Output
+		if options.Writer != nil {
+			logWriter = options.Writer
+			// Keep file-mode formatting without opening a file:
+			// logFilePath only gates color/timestamp below and
+			// the factory's own open, so clear it after.
+			logFilePath = logOptions.Output
+		} else {
+			logWriter = io.Discard
+			logFilePath = logOptions.Output
+		}
 	}
 	logFormatter := Formatter{
 		BaseTime:         options.BaseTime,
@@ -49,6 +63,10 @@ func New(options Options) (Factory, error) {
 		DisableTimestamp: !logOptions.Timestamp && logFilePath != "",
 		FullTimestamp:    logOptions.Timestamp,
 		TimestampFormat:  "-0700 2006-01-02 15:04:05",
+	}
+	if options.Writer != nil {
+		// Writer already open; factory must not open the path.
+		logFilePath = ""
 	}
 	factory := NewDefaultFactory(
 		options.Context,

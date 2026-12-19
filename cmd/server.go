@@ -8,6 +8,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/emperorkingdom/hello-world/common/logrotate"
 	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	"github.com/emperorkingdom/hello-world/limiter"
@@ -87,7 +88,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		// bound until the disk filled, after which cert renewal,
 		// DNS/geo writes and everything else started failing.
 		// (Stdout/journald, the default, already rotates.)
-		w, err := newRotatingWriter(initialLogOutput, defaultLogMaxBytes)
+		w, err := logrotate.Acquire(initialLogOutput, 0o644)
 		if err != nil {
 			log.WithField("err", err).Error("Open log file failed, using stdout instead")
 		} else {
@@ -131,46 +132,74 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	// and the signal path unlocked, resurrecting nodes/core while
 	// the deferred vc.Close() and process exit were in flight.
 	var gate lifecycleGate
-	if watch {
-		err = c.Watch(config, xdns, sdns, func() {
-			gate.reload(func() {
-				applyLogLevel(c.LogConfig.Level)
-				if c.LogConfig.Output != initialLogOutput {
-					log.Warn("Log.Output change requires a restart to take effect")
-				}
-				nodes.Close()
-				err = vc.Close()
-				if err != nil {
-					log.WithField("err", err).Error("Restart node failed")
-				}
-				vc, err = vCore.NewCore(c.CoresConfig)
-				if err != nil {
-					// Old core/nodes are already closed; exiting lets
-					// systemd restart with the new config instead of
-					// the process idling with no nodes running.
-					log.WithField("err", err).Error("New core failed, exiting for restart")
-					os.Exit(1)
-				}
-				err = vc.Start()
-				if err != nil {
-					log.WithField("err", err).Error("Start core failed, exiting for restart")
-					os.Exit(1)
-				}
-				log.Info("Core ", vc.Type(), " restarted")
-				err = nodes.Start(c.NodeConfig, vc)
-				if err != nil {
-					log.WithField("err", err).Error("Run nodes failed, exiting for restart")
-					os.Exit(1)
-				}
-				log.Info("Nodes restarted")
-				runtime.GC()
-			})
+	// reloadFromDisk is the single serialized reload path shared
+	// by the file watcher and SIGHUP: load into a temp first (a
+	// broken config keeps the running one), then restart nodes
+	// and core under the lifecycle gate.
+	reloadFromDisk := func(reason string) {
+		gate.reload(func() {
+			nc := conf.New()
+			if err := nc.LoadFromPath(config); err != nil {
+				log.WithField("err", err).Error("reload config error, keep old config")
+				return
+			}
+			*c = *nc
+			log.WithField("reason", reason).Info("reloading config...")
+			applyLogLevel(c.LogConfig.Level)
+			if c.LogConfig.Output != initialLogOutput {
+				log.Warn("Log.Output change requires a restart to take effect")
+			}
+			nodes.Close()
+			err = vc.Close()
+			if err != nil {
+				log.WithField("err", err).Error("Restart node failed")
+			}
+			vc, err = vCore.NewCore(c.CoresConfig)
+			if err != nil {
+				// Old core/nodes are already closed; exiting lets
+				// systemd restart with the new config instead of
+				// the process idling with no nodes running.
+				log.WithField("err", err).Error("New core failed, exiting for restart")
+				os.Exit(1)
+			}
+			err = vc.Start()
+			if err != nil {
+				log.WithField("err", err).Error("Start core failed, exiting for restart")
+				os.Exit(1)
+			}
+			log.Info("Core ", vc.Type(), " restarted")
+			err = nodes.Start(c.NodeConfig, vc)
+			if err != nil {
+				log.WithField("err", err).Error("Run nodes failed, exiting for restart")
+				os.Exit(1)
+			}
+			log.Info("Nodes restarted")
+			runtime.GC()
+			log.Info("reload config success")
 		})
+	}
+	if watch {
+		err = c.Watch(config, xdns, sdns, func() { reloadFromDisk("file changed") })
 		if err != nil {
 			log.WithField("err", err).Error("start watch failed")
 			os.Exit(1)
 		}
 	}
+	// SIGHUP reloads the config instead of terminating (the Go
+	// default): systemd reload, logrotate postrotate and operator
+	// habit all send SIGHUP expecting a daemon to re-read its
+	// config, and killing the node process on it dropped every
+	// user until systemd restarted it. Reloads serialize with
+	// the file watcher and shutdown through the lifecycle gate;
+	// a SIGHUP during shutdown is ignored by the gate.
+	hupSignals := make(chan os.Signal, 1)
+	signal.Notify(hupSignals, syscall.SIGHUP)
+	defer signal.Stop(hupSignals)
+	go func() {
+		for range hupSignals {
+			reloadFromDisk("SIGHUP")
+		}
+	}()
 	// clear memory
 	runtime.GC()
 	// wait exit signal

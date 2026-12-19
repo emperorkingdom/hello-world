@@ -207,6 +207,9 @@ func getCore(c *conf.XrayConfig) (*core.Instance, error) {
 		Inbound:  inBoundConfig,
 		Outbound: outBoundConfig,
 	}
+	// File logs rotate (see logrotate.go); must register before
+	// core.New builds the log app handlers.
+	registerRotatingFileLog()
 	server, err := core.New(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create instance: %w", err)

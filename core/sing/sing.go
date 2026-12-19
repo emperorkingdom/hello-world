@@ -9,6 +9,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 
+	"github.com/emperorkingdom/hello-world/common/logrotate"
 	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	box "github.com/sagernet/sing-box"
@@ -32,6 +33,8 @@ type Sing struct {
 	logFactory                log.Factory
 	users                     *UserMap
 	nodeReportMinTrafficBytes map[string]int64
+	logWriter                 *logrotate.Writer
+	sendIPOutbounds           map[string]string // node tag -> SendIP
 }
 
 type UserMap struct {
@@ -74,13 +77,30 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 			ServerPort: c.SingConfig.NtpConfig.ServerPort,
 		},
 	}
+	// File log output goes through a rotating writer: sing-box
+	// otherwise appends to Log.Output without bound until the
+	// disk fills. Acquiring here also surfaces an unwritable
+	// path at core construction instead of box start.
+	var logWriter *logrotate.Writer
+	var err error
+	if out := c.SingConfig.LogConfig.Output; !c.SingConfig.LogConfig.Disabled &&
+		out != "" && out != "stdout" && out != "stderr" {
+		logWriter, err = logrotate.Acquire(out, 0o644)
+		if err != nil {
+			return nil, fmt.Errorf("open sing log file error: %s", err)
+		}
+	}
 	// Do not clobber SING_DNS_PATH: cmd/server reads it after the
 	// cores start to watch the DNS file for changes.
 	b, err := box.New(box.Options{
-		Context: ctx,
-		Options: options,
+		Context:   ctx,
+		Options:   options,
+		LogWriter: logWriter,
 	})
 	if err != nil {
+		if logWriter != nil {
+			_ = logWriter.Close()
+		}
 		return nil, err
 	}
 	hs := &HookServer{
@@ -97,6 +117,8 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 			uidMap: make(map[string]int),
 		},
 		nodeReportMinTrafficBytes: make(map[string]int64),
+		logWriter:                 logWriter,
+		sendIPOutbounds:           make(map[string]string),
 	}, nil
 }
 
@@ -105,7 +127,12 @@ func (b *Sing) Start() error {
 }
 
 func (b *Sing) Close() error {
-	return b.box.Close()
+	err := b.box.Close()
+	if b.logWriter != nil {
+		_ = b.logWriter.Close()
+		b.logWriter = nil
+	}
+	return err
 }
 
 func (b *Sing) Protocols() []string {

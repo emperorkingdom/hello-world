@@ -52,6 +52,8 @@ type Router struct {
 	neighborResolver             adapter.NeighborResolver
 	pauseManager                 pause.Manager
 	trackers                     []adapter.ConnectionTracker
+	inboundOutboundAccess        sync.RWMutex
+	inboundOutbounds             map[string]string
 	platformInterface            adapter.PlatformInterface
 }
 
@@ -264,6 +266,33 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
 
 func (r *Router) Rules() []adapter.Rule {
 	return r.rules
+}
+
+// SetInboundOutbound pins an inbound to an outbound tag (for
+// v2bx SendIP egress pinning). It only overrides the default
+// outbound selection: explicit route rules (reject, hijack,
+// route to a named outbound) keep their meaning.
+func (r *Router) SetInboundOutbound(inboundTag string, outboundTag string) {
+	r.inboundOutboundAccess.Lock()
+	defer r.inboundOutboundAccess.Unlock()
+	if outboundTag == "" {
+		delete(r.inboundOutbounds, inboundTag)
+		return
+	}
+	if r.inboundOutbounds == nil {
+		r.inboundOutbounds = make(map[string]string)
+	}
+	r.inboundOutbounds[inboundTag] = outboundTag
+}
+
+func (r *Router) pinnedOutbound(inboundTag string) (adapter.Outbound, bool) {
+	r.inboundOutboundAccess.RLock()
+	outboundTag, found := r.inboundOutbounds[inboundTag]
+	r.inboundOutboundAccess.RUnlock()
+	if !found {
+		return nil, false
+	}
+	return r.outbound.Outbound(outboundTag)
 }
 
 func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {

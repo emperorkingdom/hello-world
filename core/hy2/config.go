@@ -255,19 +255,40 @@ func (n *Hysteria2node) getRequestHook(c *serverConfig) (server.RequestHook, err
 	return nil, nil
 }
 
-func (n *Hysteria2node) getOutboundConfig(c *serverConfig, rawDNS panel.RawDNS) (server.Outbound, error) {
+func (n *Hysteria2node) getOutboundConfig(c *serverConfig, rawDNS panel.RawDNS, sendIP string) (server.Outbound, error) {
 	// Resolver, ACL, actual outbound are all implemented through the Outbound interface.
 	// Depending on the config, we build a chain like this:
 	// Resolver(ACL(Outbounds...))
 
 	// Outbounds
+	// SendIP pins egress source address (previously warn-ignored
+	// on hy2). It applies to direct outbounds; a socks5/http
+	// outbound's egress is the proxy's, so combining them is a
+	// config error rather than a silently unpinned node.
+	var sendAddr net.IP
+	if sendIP != "" {
+		if sendIP == "origin" || sendIP == "srcip" {
+			return nil, fmt.Errorf("hysteria2 core: SendIP %q is not supported (use a local IP address)", sendIP)
+		}
+		sendAddr = net.ParseIP(sendIP)
+		if sendAddr == nil {
+			return nil, fmt.Errorf("hysteria2 core: invalid SendIP %q", sendIP)
+		}
+	}
 	var obs []outbounds.OutboundEntry
 	if len(c.Outbounds) == 0 {
 		// Guarantee we have at least one outbound
-		obs = []outbounds.OutboundEntry{{
-			Name:     "default",
-			Outbound: outbounds.NewDirectOutboundSimple(outbounds.DirectOutboundModeAuto),
-		}}
+		var ob outbounds.PluggableOutbound
+		var err error
+		if sendAddr != nil {
+			ob, err = directOutboundWithSendIP(serverConfigOutboundDirect{}, sendAddr)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			ob = outbounds.NewDirectOutboundSimple(outbounds.DirectOutboundModeAuto)
+		}
+		obs = []outbounds.OutboundEntry{{Name: "default", Outbound: ob}}
 	} else {
 		obs = make([]outbounds.OutboundEntry, len(c.Outbounds))
 		for i, entry := range c.Outbounds {
@@ -278,10 +299,20 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig, rawDNS panel.RawDNS) 
 			var err error
 			switch strings.ToLower(entry.Type) {
 			case "direct":
-				ob, err = serverConfigOutboundDirectToOutbound(entry.Direct)
+				if sendAddr != nil {
+					ob, err = directOutboundWithSendIP(entry.Direct, sendAddr)
+				} else {
+					ob, err = serverConfigOutboundDirectToOutbound(entry.Direct)
+				}
 			case "socks5":
+				if sendAddr != nil {
+					return nil, fmt.Errorf("hysteria2 core: SendIP cannot pin a socks5 outbound (egress is the proxy's)")
+				}
 				ob, err = serverConfigOutboundSOCKS5ToOutbound(entry.SOCKS5)
 			case "http":
+				if sendAddr != nil {
+					return nil, fmt.Errorf("hysteria2 core: SendIP cannot pin an http outbound (egress is the proxy's)")
+				}
 				ob, err = serverConfigOutboundHTTPToOutbound(entry.HTTP)
 			default:
 				err = fmt.Errorf("outbounds.type unsupported outbound type")
@@ -607,7 +638,7 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		_ = conn.Close()
 		return nil, err
 	}
-	Outbound, err := n.getOutboundConfig(c, info.RawDNS)
+	Outbound, err := n.getOutboundConfig(c, info.RawDNS, config.SendIP)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -655,4 +686,20 @@ func formatAddress(ip string, port int) string {
 		ip = ip[1 : len(ip)-1]
 	}
 	return net.JoinHostPort(ip, strconv.Itoa(port))
+}
+
+// directOutboundWithSendIP builds a direct outbound bound to
+// sendAddr. The mode is forced to the address family: binding
+// only IPv4 while still allowing IPv6 destinations would leak
+// egress through the unbound family. An explicit bindIPv4/6 or
+// bindDevice in the server config conflicts with SendIP and is
+// rejected rather than silently overriding either.
+func directOutboundWithSendIP(c serverConfigOutboundDirect, sendAddr net.IP) (outbounds.PluggableOutbound, error) {
+	if c.BindIPv4 != "" || c.BindIPv6 != "" || c.BindDevice != "" {
+		return nil, fmt.Errorf("hysteria2 core: SendIP conflicts with outbounds.direct bindIPv4/bindIPv6/bindDevice")
+	}
+	if ip4 := sendAddr.To4(); ip4 != nil {
+		return outbounds.NewDirectOutboundBindToIPs(outbounds.DirectOutboundMode4, ip4, nil)
+	}
+	return outbounds.NewDirectOutboundBindToIPs(outbounds.DirectOutboundMode6, nil, sendAddr)
 }

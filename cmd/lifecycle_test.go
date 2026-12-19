@@ -1,9 +1,6 @@
 package cmd
 
 import (
-	"os"
-	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,39 +45,4 @@ func TestLifecycleGateSerializes(t *testing.T) {
 	}
 	close(release)
 	<-done
-}
-
-func TestRotatingWriter(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "v2bx.log")
-	w, err := newRotatingWriter(path, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	line := strings.Repeat("x", 40) + "\n"
-	for i := 0; i < 5; i++ {
-		if _, err := w.Write([]byte(line)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	cur, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old, err := os.ReadFile(path + ".1")
-	if err != nil {
-		t.Fatalf("rotated backup missing: %v", err)
-	}
-	if len(cur) > 100 || len(old) > 100 {
-		t.Fatalf("log files unbounded: cur=%d old=%d", len(cur), len(old))
-	}
-	if len(cur)+len(old) == 0 {
-		t.Fatal("log content lost")
-	}
-	// Writing after Close is a no-op, not a panic.
-	if _, err := w.Write([]byte("late\n")); err != nil {
-		t.Fatal(err)
-	}
 }

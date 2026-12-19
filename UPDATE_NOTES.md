@@ -1,6 +1,6 @@
 # V2bX 更新说明（2026-12-19）
 
-> 当前版本 **v0.2.10-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
+> 当前版本 **v0.2.11-wei**。本文按时间顺序记录各轮工作，靠前章节（如「三大内核没升到最新」）是当时结论，已被 v0.2.0-wei 起的内核彻底更新取代，勿单独引用；现状以文末最新一节和 README 为准。
 
 原仓库：https://github.com/wyx2685/V2bX ，HEAD 71277de（2025-12-03），一年多未更新。
 本次原则：**稳定性压倒一切**。能安全升的升，会破坏功能的坚决不升，并说明原因。
@@ -660,3 +660,46 @@ hy2 删用户踢连接、panic 路径防护、选核确定性。
   error/panic；v0.2.9 备份在 143 可回滚。代码推 GitHub
   master 030b6d11，包 SHA256
   02ba925e100ae386321a12a97fc266dd85fb2389de2e4d2cc76b670ae0e8d7f0。
+
+## v0.2.11-wei（2026-12-19 深夜）
+
+攻此前记录的四项未修：
+
+- **SIGHUP 语义**：此前 Go 默认动作直接终止进程（systemd reload/
+  logrotate/运维习惯发 HUP 会断全部用户）。现在 SIGHUP 走与配置
+  watcher 相同的串行 reloadFromDisk 路径：坏配置保留旧配置不
+  重启，`--watch=false` 时同样生效，关机中忽略。
+- **配置目录 watcher 重加**：此前 fsnotify 盯父目录 inode，整个
+  /etc/V2bX 目录被 rename 替换后继续盯旧 inode、之后改配置再
+  也不触发。现在每 2 秒核对目录身份（os.SameFile），消失/被
+  替换时重加 watch 并补一次 reload；可选 DNS 目录不存在不再
+  阻止启动，出现后自动加。含目录替换回归测试。
+- **sing/hy2 SendIP 真钉出站**（此前仅 warn 忽略，出口静默走
+  默认源地址）：sing 每节点动态 direct outbound
+  （inet4/6_bind_address）+ fork 路由 per-inbound 钉选（只覆盖
+  默认出站，显式 route 规则 reject/hijack/指定出站保持原义），
+  DelNode 清理映射与 outbound，重复 AddNode 幂等、SendIP 变更
+  替换；hy2 默认/自定义 direct outbound 绑源 IP 且强制地址族
+  （防另一族泄漏），socks5/http 出站与 SendIP 组合、显式
+  bindIPv4/6/bindDevice 与 SendIP 冲突均明确报错。
+  `origin`/`srcip` 在 sing/hy2 明确拒绝（xray 保持原义）。
+- **xray/sing 文件日志轮转**：轮转 writer 抽到 common/logrotate
+  （100MiB + `.1`，按解析后路径去重+引用计数，access=error/
+  多 core/顶层同路径共享一个 writer，符号链接轮转真实目标）；
+  xray 注册 LogType_File creator（0600、时间戳前缀不变、路径
+  不可写仍在 core 构造时报错、失败回退 stderr）；sing fork 加
+  LogWriter 透传注入（文件模式格式不变：无颜色、时间戳语义
+  不变），Close 时释放。
+- 验证：全 tags 构建 + `go vet ./...` 干净 + 全包测试全过；
+  143 独立实例（节点 101/102/106/107）实测：SIGHUP reload
+  成功、坏配置 HUP 保留旧配置且节点不断、恢复配置 watcher
+  自动 reload；sing VLESS(106,SendIP) 实连出口 143.20.156.133
+  且日志确认走 v2bx-sendip outbound；hy2(102,SendIP) 本机
+  客户端实连出口正确；顶层/sing/xray 三种文件日志均按预期
+  创建写入（xray 0600）。测试实例已停并清理，V2bX-test 未动。
+- 已发布 v0.2.11-wei：生产香港.3 2026-12-19 23:54 CST 换版，
+  2750 用户同步，实连出口正确、2MB 下载 200，journal 无
+  error/panic；v0.2.10 备份
+  /usr/local/V2bX/V2bX.bak-v0.2.10-wei-20261219155424 可回滚。
+  包 SHA256
+  d30d78cc92a8a11448fcc8cadcd4cedd33621d6b33d6427cb8b4ab733db7566d。

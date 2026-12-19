@@ -63,8 +63,10 @@ type Box struct {
 
 type Options struct {
 	option.Options
-	Context                    context.Context
-	PlatformLogWriter          log.PlatformWriter
+	Context           context.Context
+	PlatformLogWriter log.PlatformWriter
+	// LogWriter receives file-mode log output (for v2bx rotating log).
+	LogWriter                  io.Writer
 	NetworkNamespaceHolderArgs []string
 }
 
@@ -176,6 +178,7 @@ func New(options Options) (*Box, error) {
 		Options:        common.PtrValueOrDefault(options.Log),
 		Observable:     needClashAPI && experimentalOptions.ClashAPI.ExternalController != "",
 		DefaultWriter:  defaultLogWriter,
+		Writer:         options.LogWriter,
 		BaseTime:       createdAt,
 		PlatformWriter: options.PlatformLogWriter,
 	})

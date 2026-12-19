@@ -30,6 +30,9 @@ type Router interface {
 	ResetNetwork()
 	//for v2bx
 	GetCtx() context.Context
+	// SetInboundOutbound pins connections from an inbound to an
+	// outbound (SendIP egress pinning); empty outboundTag clears.
+	SetInboundOutbound(inboundTag string, outboundTag string)
 }
 
 type PreMatchAction uint8

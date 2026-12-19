@@ -147,6 +147,11 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
+	if selectedOutbound == r.outbound.Default() {
+		if pinned, found := r.pinnedOutbound(metadata.Inbound); found {
+			selectedOutbound = pinned
+		}
+	}
 	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
@@ -304,6 +309,11 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
+	}
+	if selectedOutbound == r.outbound.Default() {
+		if pinned, found := r.pinnedOutbound(metadata.Inbound); found {
+			selectedOutbound = pinned
+		}
 	}
 	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP)
 	if err != nil {

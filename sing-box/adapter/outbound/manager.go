@@ -183,3 +183,27 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	}
 	return nil
 }
+
+func (m *Manager) Remove(tag string) error {
+	m.access.Lock()
+	outbound, found := m.outboundByTag[tag]
+	if !found {
+		m.access.Unlock()
+		return os.ErrInvalid
+	}
+	delete(m.outboundByTag, tag)
+	m.outbounds = slices.DeleteFunc(m.outbounds, func(it adapter.Outbound) bool {
+		return it.Tag() == tag
+	})
+	m.sortedOutbounds = slices.DeleteFunc(m.sortedOutbounds, func(it adapter.Outbound) bool {
+		return it.Tag() == tag
+	})
+	if m.defaultOutbound != nil && m.defaultOutbound.Tag() == tag {
+		m.defaultOutbound = nil
+	}
+	m.access.Unlock()
+	if closer, isCloser := outbound.(interface{ Close() error }); isCloser {
+		return closer.Close()
+	}
+	return nil
+}
