@@ -397,3 +397,5 @@ replace github.com/sagernet/sing-box => ./sing-box
 replace github.com/xtls/xray-core => github.com/wyx2685/xray-core v0.0.0-20261210053515-8b958a12d3cb
 
 replace github.com/sagernet/sing-vmess => ./sing-vmess
+
+replace github.com/xtls/reality => ./reality

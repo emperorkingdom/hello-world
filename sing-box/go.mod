@@ -198,3 +198,5 @@ require (
 )
 
 replace github.com/sagernet/sing-vmess => ../sing-vmess
+
+replace github.com/xtls/reality => ../reality

@@ -736,3 +736,8 @@ SendIP 调研报告迟到后补的三个泄漏口（v0.2.11 的真钉仍有缝�
 ## v0.2.12.3-wei（2026-12-20，菜单颜色区分）
 - install.sh 菜单加 ANSI 颜色：青色边框标题、分组分隔线（安装管理/服务控制/开机自启/工具）、编号青色加粗、卸载红色、生成配置/放行端口黄色突出；状态运行中绿/未运行红/未安装黄，开机自启是绿/否黄；成功绿、错误红、警告黄、提示青、步骤蓝。非 tty、NO_COLOR 或 TERM=dumb 时自动关色。0-17 菜单与引导 15 功能不变。二进制与 v0.2.12 相同。
 - 菜单 15 生成配置后自动启动：systemctl enable + restart，显示运行状态，失败提示选 8 看日志；未安装时只保存配置并提示先选 1。
+
+## v0.2.13-wei（2026-12-20，Reality MLKEM 兼容）
+- 问题：xray 26.11.9 的 Reality 硬拒绝不带 X25519MLKEM768 key share 的 ClientHello；mihomo/Clash Meta 默认剥掉 MLKEM（除非订阅写 support-x25519mlkem768: true），导致订阅原参数连不上，原版旧 xray 可用。
+- 修复：vendor xtls/reality 到 reality/（go.mod 与 sing-box/go.mod 加 replace，一处 patch 两内核共用）：无 MLKEM 时若有普通 X25519 key share 就用它做 Reality 认证（原版语义）。认证强度不变（私钥 ECDH + sessionId AEAD + shortId 校验）。
+- 验证：全包测试全过、vet 干净；独立实例（mock 面板 + xray 内核 Reality 节点）实测 mihomo v1.19.35 无字段/有字段、xray 26.11.9 客户端、sing-box 1.14.4 客户端均实连成功（http 301）。订阅无需改字段，各服务器一键更新即可。
