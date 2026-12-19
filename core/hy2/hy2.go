@@ -1,6 +1,8 @@
 package hy2
 
 import (
+	"sync"
+
 	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	"go.uber.org/zap"
@@ -9,9 +11,18 @@ import (
 var _ vCore.Core = (*Hysteria2)(nil)
 
 type Hysteria2 struct {
-	Hy2nodes map[string]Hysteria2node
-	Auth     *V2bX
+	// mu guards Hy2nodes; each node has its own Authenticator so a
+	// user added on one node cannot authenticate on another.
+	mu       sync.RWMutex
+	Hy2nodes map[string]*Hysteria2node
 	Logger   *zap.Logger
+}
+
+func (h *Hysteria2) getNode(tag string) (*Hysteria2node, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n, ok := h.Hy2nodes[tag]
+	return n, ok
 }
 
 func init() {
@@ -28,34 +39,31 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 		return nil, err
 	}
 	return &Hysteria2{
-		Hy2nodes: make(map[string]Hysteria2node),
-		Auth: &V2bX{
-			usersMap: make(map[string]int),
-		},
-		Logger: log,
+		Hy2nodes: make(map[string]*Hysteria2node),
+		Logger:   log,
 	}, nil
 }
 
 func (h *Hysteria2) Protocols() []string {
-	return []string{
-		"hysteria2",
-	}
+	return []string{"hysteria2"}
 }
 
-func (h *Hysteria2) Start() error {
-	return nil
-}
+func (h *Hysteria2) Start() error { return nil }
 
 func (h *Hysteria2) Close() error {
-	for _, n := range h.Hy2nodes {
-		err := n.Hy2server.Close()
-		if err != nil {
-			return err
+	h.mu.Lock()
+	nodes := h.Hy2nodes
+	h.Hy2nodes = make(map[string]*Hysteria2node)
+	h.mu.Unlock()
+	var firstErr error
+	for _, n := range nodes {
+		if n.Hy2server != nil {
+			if err := n.Hy2server.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
-func (h *Hysteria2) Type() string {
-	return "hysteria2"
-}
+func (h *Hysteria2) Type() string { return "hysteria2" }

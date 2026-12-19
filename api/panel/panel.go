@@ -36,7 +36,7 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		client = resty.NewWithLocalAddr(&net.TCPAddr{
 			IP: net.ParseIP(c.APISendIP),
 		})
-	} else {	
+	} else {
 		client = resty.New()
 	}
 	client.SetRetryCount(3)
@@ -87,4 +87,16 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		UserList:  &UserListBody{},
 		AliveMap:  &AliveMap{},
 	}, nil
+}
+
+// ResetNodeEtag forces the next GetNodeInfo to re-fetch instead of
+// getting 304, used when applying a node change failed locally.
+func (c *Client) ResetNodeEtag() {
+	c.nodeEtag = ""
+	c.responseBodyHash = ""
+}
+
+// ResetUserEtag forces the next GetUserList to re-fetch.
+func (c *Client) ResetUserEtag() {
+	c.userEtag = ""
 }

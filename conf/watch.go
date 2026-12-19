@@ -20,7 +20,10 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 		defer watcher.Close()
 		for {
 			select {
-			case e := <-watcher.Events:
+			case e, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
 				if e.Has(fsnotify.Chmod) {
 					continue
 				}
@@ -36,15 +39,21 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 					default:
 						log.Println("config file changed, reloading...")
 					}
-					*p = *New()
-					err := p.LoadFromPath(filePath)
-					if err != nil {
-						log.Printf("reload config error: %s", err)
+					// Load into a temp first: a broken config must
+					// not wipe the running config or trigger reload.
+					nc := New()
+					if err := nc.LoadFromPath(filePath); err != nil {
+						log.Printf("reload config error, keep old config: %s", err)
+						return
 					}
+					*p = *nc
 					reload()
 					log.Println("reload config success")
 				}()
-			case err := <-watcher.Errors:
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
 				if err != nil {
 					log.Printf("File watcher error: %s", err)
 				}

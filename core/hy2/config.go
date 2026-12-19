@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emperorkingdom/hello-world/api/panel"
-	"github.com/emperorkingdom/hello-world/conf"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 	"github.com/apernet/hysteria/extras/v2/masq"
@@ -20,6 +18,8 @@ import (
 	"github.com/apernet/hysteria/extras/v2/outbounds"
 	"github.com/apernet/hysteria/extras/v2/sniff"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
+	"github.com/emperorkingdom/hello-world/api/panel"
+	"github.com/emperorkingdom/hello-world/conf"
 	"go.uber.org/zap"
 )
 
@@ -437,7 +437,7 @@ func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string, logger 
 	}
 	err := <-errChan
 	if err != nil {
-		logger.Fatal("failed to serve masquerade HTTP(S)", zap.Error(err))
+		logger.Error("failed to serve masquerade HTTP(S)", zap.Error(err))
 	}
 }
 

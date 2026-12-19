@@ -157,29 +157,24 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		ForceContentType("application/json").
 		Get(path)
 
+	if r == nil {
+		return nil, fmt.Errorf("received nil response")
+	}
 	if r.StatusCode() == 304 {
 		return nil, nil
+	}
+	if err = c.checkResponse(r, path, err); err != nil {
+		return nil, err
 	}
 	hash := sha256.Sum256(r.Body())
 	newBodyHash := hex.EncodeToString(hash[:])
 	if c.responseBodyHash == newBodyHash {
 		return nil, nil
 	}
-	c.responseBodyHash = newBodyHash
-	c.nodeEtag = r.Header().Get("ETag")
-	if err = c.checkResponse(r, path, err); err != nil {
-		return nil, err
-	}
-
-	if r != nil {
-		defer func() {
-			if r.RawBody() != nil {
-				r.RawBody().Close()
-			}
-		}()
-	} else {
-		return nil, fmt.Errorf("received nil response")
-	}
+	// Do not commit etag/hash yet: if parsing below fails, the next
+	// poll must fetch the same change again instead of seeing 304 /
+	// same hash and losing the node update forever.
+	newEtag := r.Header().Get("ETag")
 	node = &NodeInfo{
 		Id:   c.NodeId,
 		Type: c.NodeType,
@@ -264,19 +259,28 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 		node.Security = Tls
 	}
 
+	if cm == nil {
+		return nil, fmt.Errorf("decode node params error: empty response")
+	}
 	// parse rules and dns
 	for i := range cm.Routes {
 		var matchs []string
-		if _, ok := cm.Routes[i].Match.(string); ok {
-			matchs = strings.Split(cm.Routes[i].Match.(string), ",")
-		} else if _, ok = cm.Routes[i].Match.([]string); ok {
-			matchs = cm.Routes[i].Match.([]string)
-		} else {
-			temp := cm.Routes[i].Match.([]interface{})
-			matchs = make([]string, len(temp))
-			for i := range temp {
-				matchs[i] = temp[i].(string)
+		switch m := cm.Routes[i].Match.(type) {
+		case string:
+			matchs = strings.Split(m, ",")
+		case []string:
+			matchs = m
+		case []interface{}:
+			for _, v := range m {
+				if s, ok := v.(string); ok {
+					matchs = append(matchs, s)
+				}
 			}
+		default:
+			continue
+		}
+		if len(matchs) == 0 {
+			continue
 		}
 		switch cm.Routes[i].Action {
 		case "block":
@@ -305,27 +309,49 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	}
 
 	// set interval
-	node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
-	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
+	if cm.BaseConfig != nil {
+		node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
+		node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
+	}
+	if node.PushInterval <= 0 {
+		node.PushInterval = time.Minute
+	}
+	if node.PullInterval <= 0 {
+		node.PullInterval = time.Minute
+	}
 
 	node.Common = cm
 	// clear
 	cm.Routes = nil
 	cm.BaseConfig = nil
 
+	// Parse succeeded: now it is safe to remember etag/hash.
+	c.responseBodyHash = newBodyHash
+	c.nodeEtag = newEtag
 	return node, nil
 }
 
 func intervalToTime(i interface{}) time.Duration {
-	switch reflect.TypeOf(i).Kind() {
-	case reflect.Int:
-		return time.Duration(i.(int)) * time.Second
-	case reflect.String:
-		i, _ := strconv.Atoi(i.(string))
-		return time.Duration(i) * time.Second
-	case reflect.Float64:
-		return time.Duration(i.(float64)) * time.Second
+	switch v := i.(type) {
+	case nil:
+		return 0
+	case int:
+		return time.Duration(v) * time.Second
+	case int64:
+		return time.Duration(v) * time.Second
+	case float64:
+		return time.Duration(v) * time.Second
+	case string:
+		n, _ := strconv.Atoi(v)
+		return time.Duration(n) * time.Second
 	default:
-		return time.Duration(reflect.ValueOf(i).Int()) * time.Second
+		rv := reflect.ValueOf(i)
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return time.Duration(rv.Int()) * time.Second
+		case reflect.Float32, reflect.Float64:
+			return time.Duration(rv.Float()) * time.Second
+		}
+		return 0
 	}
 }

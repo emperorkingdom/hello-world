@@ -3,10 +3,10 @@ package hy2
 import (
 	"sync"
 
+	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/emperorkingdom/hello-world/common/counter"
 	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/limiter"
-	"github.com/apernet/hysteria/core/v2/server"
 	"go.uber.org/zap"
 )
 
@@ -38,16 +38,14 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
 	if ok {
 		userlimitInfo := userLimit.(*limiter.UserLimitInfo)
-		if userlimitInfo.OverLimit {
-			userlimitInfo.OverLimit = false
+		if userlimitInfo.IsOverLimit() {
+			userlimitInfo.SetOverLimit(false)
 			return false
 		}
 	}
 
-	if c, exists = h.Counter.Load(h.Tag); !exists {
-		c = counter.NewTrafficCounter()
-		h.Counter.Store(h.Tag, c)
-	}
+	c, _ = h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
+	_ = exists
 
 	if tc, ok := c.(*counter.TrafficCounter); ok {
 		tc.Rx(id, int(rx))

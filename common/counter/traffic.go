@@ -54,9 +54,33 @@ func (c *TrafficCounter) Len() int {
 
 func (c *TrafficCounter) Reset(uuid string) {
 	if cts, ok := c.Counters.Load(uuid); ok {
-		cts.(*TrafficStorage).UpCounter.Store(0)
-		cts.(*TrafficStorage).DownCounter.Store(0)
+		s := cts.(*TrafficStorage)
+		s.UpCounter.Swap(0)
+		s.DownCounter.Swap(0)
 	}
+}
+
+// Drain atomically takes the accumulated traffic, leaving zero behind.
+// Bytes counted concurrently are either included or remain for next time;
+// nothing is lost between reading and resetting.
+func (s *TrafficStorage) Drain() (up, down int64) {
+	return s.UpCounter.Swap(0), s.DownCounter.Swap(0)
+}
+
+// DrainAbove drains only if the total exceeds minBytes; otherwise the
+// amounts are put back so small traffic keeps accumulating.
+func (s *TrafficStorage) DrainAbove(minBytes int64) (up, down int64, ok bool) {
+	up, down = s.Drain()
+	if up+down <= minBytes {
+		if up != 0 {
+			s.UpCounter.Add(up)
+		}
+		if down != 0 {
+			s.DownCounter.Add(down)
+		}
+		return 0, 0, false
+	}
+	return up, down, true
 }
 
 func (c *TrafficCounter) Delete(uuid string) {

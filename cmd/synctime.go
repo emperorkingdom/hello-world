@@ -3,8 +3,8 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/emperorkingdom/hello-world/common/systime"
 	"github.com/beevik/ntp"
+	"github.com/emperorkingdom/hello-world/common/systime"
 	"github.com/spf13/cobra"
 )
 

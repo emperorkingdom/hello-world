@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"encoding/json"
 
@@ -40,19 +41,21 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 	if len(rn.Include) != 0 {
-		file, _ := strings.CutPrefix(rn.Include, ":")
-		switch file {
-		case "http", "https":
-			rsp, err := http.Get(file)
+		if strings.HasPrefix(rn.Include, "http://") || strings.HasPrefix(rn.Include, "https://") {
+			client := &http.Client{Timeout: 30 * time.Second}
+			rsp, err := client.Get(rn.Include)
 			if err != nil {
 				return err
 			}
 			defer rsp.Body.Close()
-			data, err = io.ReadAll(json5.NewTrimNodeReader(rsp.Body))
+			if rsp.StatusCode < 200 || rsp.StatusCode >= 300 {
+				return fmt.Errorf("open include file error: http status %d", rsp.StatusCode)
+			}
+			data, err = io.ReadAll(io.LimitReader(json5.NewTrimNodeReader(rsp.Body), 10<<20))
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
-		default:
+		} else {
 			f, err := os.Open(rn.Include)
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)

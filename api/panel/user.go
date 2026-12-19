@@ -91,28 +91,22 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 }
 
 // GetUserAlive will fetch the alive_ip count for users
+// GetUserAlive returns (nil, nil) when the fetch fails so callers keep
+// the previous alive data instead of clearing device-limit state.
 func (c *Client) GetUserAlive() (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
 	const path = "/api/v1/server/UniProxy/alivelist"
 	r, err := c.client.R().
 		ForceContentType("application/json").
 		Get(path)
-	if err != nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	if err != nil || r == nil || r.StatusCode() >= 399 {
+		return nil, nil
 	}
-	if r == nil || r.RawResponse == nil {
-		fmt.Printf("received nil response or raw response")
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	alive := &AliveMap{}
+	if err := json.Unmarshal(r.Body(), alive); err != nil {
+		return nil, nil
 	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
-	}
-
-	return c.AliveMap.Alive, nil
+	c.AliveMap = alive
+	return alive.Alive, nil
 }
 
 type UserTraffic struct {

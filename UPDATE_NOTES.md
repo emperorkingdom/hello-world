@@ -68,3 +68,56 @@ hysteria v2.6.4）保持原版。这是目前能保证功能完整的唯一稳�
 ```
 GOEXPERIMENT=jsonv2 go build -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -o V2bX .
 ```
+
+## v0.1.2-wei 深度修复（2026-12-19）
+
+审查后修复约 26 项，原则不变：稳字当头，三大内核不升。
+
+### 危险/崩溃类
+- 卸载确认答 n 仍继续删文件：已加 return。
+- limiter AliveList/UUIDtoUID/UserLimitInfo/rules 并发读写：加锁；
+  GetOnlineDevice 不再换 map 指针。
+- LinkManager.CloseAll 无锁遍历 map（可 fatal）：快照后关。
+- common/task 间隔变更时监控协程自我复制：捕获本轮 stop 通道；
+  Interval 读写加锁，PushInterval 误赋 PullInterval 已改。
+- 面板非法正则 MustCompile 崩进程：改 Compile，坏规则保留旧规则。
+- 面板数据多处类型断言/空 matchs/BaseConfig 为 nil/interval 非法：安全解析。
+- hy2 配置错误 Fatal、logger Panic、masquerade Fatal、xray 配置 Panic：
+  改为返回 error 或记日志。
+- 多节点启动部分失败后 Close 必 panic（nil controller）：清理已启动的。
+- 配置热加载坏配置重载成空配置：先加载到临时对象，成功才替换并 reload。
+- xray trojan 空 NetworkSettings 报错、vless 空 network：默认 tcp。
+- sing shadowsocks 2022 短 uuid 切片 panic、DelUsers 未知类型 nil 调用：加防护。
+
+### 流量/对接类
+- sing ConnCounter Read/Write 用 Store 覆盖计数：改 Add。
+- 三内核 Load-then-Store(0) 竞态少报：改原子 Swap 排空（DrainAbove，
+  低于上报阈值放回继续累计）。
+- 上报失败即丢：失败流量保留 pending，下次合并上报；
+  删用户/删节点前先排空到 pending。
+- etag/hash 在校验/解析前提交导致节点变更永久丢失：解析成功才提交；
+  本地应用失败（删/加节点、增删用户）时重置 etag 下次重拉。
+- 跨节点越权：hy2 改每节点独立鉴权表；sing uidMap 改 tag+uuid 键。
+- 自定义 Name 时节点变更不重建 limiter 导致用户集冻结：始终重建；
+  旧 limiter 删除顺序修正。
+- 设备数限制可被并发新 IP 绕过：同时计本节点当前 IP 数。
+- alive 拉取失败清零：失败返回 nil，保留旧数据。
+
+### 证书/配置类
+- 证书续期：CheckCert 错误被吞、Renew 未传现有私钥、路径占位符未展开：已修。
+- 私钥文件 0644 改 0600（lego、自签、lego 账户文件）；
+  自签 RSA 密钥 PEM 标签误写 EC PRIVATE KEY 已改；fd 泄漏已关。
+- Include 远程配置完全不可用（scheme 判断写错）：已修，加超时/状态/大小限制。
+
+### 依赖
+- 升级：fsnotify v1.10.1、logrus v1.10.2、ntp v1.5.0、brotli v1.3.0、
+  chi v5.5.0、go-jose v4.1.9、klauspost/compress v1.21.0、utls v1.8.2 等。
+- x/crypto/x/net/x/text/x/sys 试升最新后全内核链接失败
+  （sing-box http2 linkname relocation target not defined），
+  退回兼容版 v0.48.0/v0.49.0/v0.34.0/v0.41.0。卡内核的漏洞仍修不了。
+
+### 未动（记录）
+- 动态限速整体是死的：任务创建后从未 Start，c.traffic 从未填充。
+  启用需要真实面板联调验证，本次只加 nil 配置防护，不启用。
+- dispatcher 对非法 destination 的 panic 为上游 xray 风格，未改。
+- 真实面板对接、真实流量仍需实机测试（143 测试机）。
