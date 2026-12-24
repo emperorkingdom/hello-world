@@ -1,6 +1,6 @@
 # V2bX
 
-> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.9-wei**（2026-12-19）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
+> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.14-wei**（2026-12-24）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
 
 [![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
@@ -10,7 +10,7 @@ A V2board node server based on multi core, modified from XrayR.
 
 **注意：本项目需要搭配[修改版 V2board](https://github.com/wyx2685/v2board)（Xboard 同类面板亦可对接）。**
 
-## 当前版本与内核（v0.2.9-wei）
+## 当前版本与内核（v0.2.14-wei）
 
 | 内核 | 版本 | 说明 |
 |---|---|---|
@@ -53,7 +53,7 @@ A V2board node server based on multi core, modified from XrayR.
 | 审计规则 | √ | √ | √ |
 | 面板下发 DNS 路由 | √ | ✗（见已知限制） | √（解析失败自动回退默认解析） |
 | 在线 IP 数限制（含 UDP） | √ | √ | √ |
-| 连接数限制 | √ | √ | √ |
+| 连接数限制 `ConnLimit` | 暂不支持 | 暂不支持 | 暂不支持 |
 | 跨节点 IP 数限制 | √ | √ | √ |
 | 按用户限速（TCP+UDP） | √ | √ | √ |
 | 动态限速（默认关） | √ | √ | √ |
@@ -68,7 +68,9 @@ wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/inst
 
 脚本打开 **0–17 管理菜单**：0 修改配置；1 安装、2 更新、3 卸载；4 启动、5 停止、6 重启、7 状态、8 日志；9/10 开机自启开关；11 一键 BBR；12 查看版本；13 生成 X25519 密钥；14 升级维护脚本；15 生成配置文件；16 放行所有端口；17 退出。
 
-二进制从 GitHub Release `v0.2.9-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
+二进制从 GitHub Release `v0.2.14-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
+
+**从旧版升级**　先用菜单第 14 项升级脚本，退出并重新运行 `v2bx`，再选第 2 项。新版脚本会校验压缩包同名的 `.sha256` 文件，备份原程序和脚本，并在重启失败时尝试回滚。实际配置 `/etc/V2bX/config.json` 保持不变。
 
 ### 手动安装
 
@@ -78,26 +80,30 @@ wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/inst
 
 完整示例见 [example/config.json](example/config.json)，详细教程见[原项目文档](https://v2bx.v-50.me/)。要点：
 
-* 顶层 `Cores` 声明要启用的内核（`Type`: `xray` / `sing` / `hysteria2`，同名重复启动报错）；`Nodes` 每项对接一个面板节点：`ApiHost`、`ApiKey`、`NodeID`、`NodeType`（vmess/vless/trojan/shadowsocks/hysteria/hysteria2/tuic/anytls），可选 `Core`/`CoreName` 指定内核、`ListenIP`/`SendIP`、`LimitConfig`（设备数/连接数/限速/动态限速）。
+* 顶层 `Cores` 声明要启用的内核（`Type`: `xray` / `sing` / `hysteria2`，同名重复启动报错）；`Nodes` 每项对接一个面板节点：`ApiHost`、`ApiKey`、`NodeID`、`NodeType`（vmess/vless/trojan/shadowsocks/hysteria/hysteria2/tuic/anytls），可选 `Core`/`CoreName` 指定内核、`ListenIP`/`SendIP`、`LimitConfig`（设备数/限速/动态限速）。
 * sing 内核可在 `Cores` 里配 `OriginalPath` 指向静态 sing-box 配置（自定义 DNS/路由走这里，见已知限制）。
 * 证书 `CertConfig.CertMode`：`file` / `http` / `dns` / `self` / `none`。TLS 节点未配证书或显式 `none` 会打 Error/Warn 并以明文提供服务（CDN 回源等场景可加 `"AllowPlaintext": true` 消音）；hysteria2 节点不允许 `none`。`dns` 模式的 `DNSEnv` 按节点注入、互不串扰（exec provider 脚本需自带凭据）。
 * 配置文件修改后自动热加载；坏配置不会把运行中的实例重载成空配置。
+
+* `ReportMinTraffic` 的单位为 KiB。兼容旧名 `MinReportTraffic`，两者同时存在时以新字段为准。`DeviceOnlineMinTraffic` 按每单位 1000 字节计算，阈值为正时无流量记录的设备不计入在线。
+* 节点级可选项 `"TrafficStateDir": "/var/lib/V2bX/pending"` 用于保存上报失败的批次。目录应位于本机可写的持久化存储中，每个节点只由一个实例管理。文件只含批次标识、数字用户 ID 和流量，权限为 0600。未配置时仅在内存重试。该功能无法找回崩溃前尚未取出的计数器。
 
 ## 已知限制
 
 * **Reality 需要较新客户端**：新版 xray / sing-box 内核的 Reality 握手与旧客户端不兼容（实测 sing-box 1.14.4 客户端握手失败、1.14.10 正常）。升级服务端后，旧客户端连不上时先升级客户端。
 * **sing 内核不支持面板下发 DNS**：sing 的 DNS 在 box 创建时固化、无运行时换规则 API，面板下发的 DNS 路由会被丢弃并打 Warn（不静默）；需要自定义 DNS 请用 sing `OriginalPath` 静态配置。xray 与 hysteria2 专用核支持面板 DNS（hy2 解析失败自动回退默认解析，不会因面板 DNS 写错把域名打死）。
-* **面板断连时重启需等面板恢复**：无本地用户缓存，进程在面板不可达时重启无法拉取节点/用户，要等面板恢复后才能正常启动（既有行为）。运行中面板短暂断连不影响已同步用户连接，断连期的流量/在线数据会在恢复后合并补报；流量上报若响应丢失，协议无幂等键，极端情况下可能重复计数。
+* **面板断连时重启需等面板恢复**：无本地用户缓存，进程在面板不可达时重启无法拉取节点/用户，要等面板恢复后才能正常启动（既有行为）。运行中面板短暂断连不影响已同步用户连接，断连期的流量/在线数据会在恢复后合并补报；重试沿用原批次的 `Idempotency-Key`。面板需要在同一事务内按节点和批次去重并记账，忽略该请求头的旧面板在响应丢失时仍可能重复计量。
 * 动态限速默认关闭，需在 `LimitConfig` 显式开启并配置阈值/限速/过期（任一 ≤0 视为禁用并打 Error）。
 
 ## 构建
 
-需要 Go 1.27：
+发布包使用 Go 1.27、Python 3 和 sha256sum。从干净的版本标签构建 Linux amd64 压缩包及校验文件，默认输出到仓库外的 `../release` 目录。
 
 ```bash
-# 通过 -tags 指定要编译的内核，可选 xray、sing、hysteria2
-GOEXPERIMENT=jsonv2 go build -v -o build_assets/V2bX -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" -trimpath -ldflags "-X 'github.com/emperorkingdom/hello-world/cmd.version=v0.2.9-wei' -s -w -buildid="
+bash scripts/build-release.sh
 ```
+
+本地开发时可执行 `GOEXPERIMENT=jsonv2 go build -tags "xray sing hysteria2" -o build_assets/V2bX .`。
 
 ## TODO
 

@@ -66,11 +66,13 @@ func (c *Controller) renewCertTask() error {
 	c.drainTrafficToPending()
 	if err := c.server.DelNode(c.tag); err != nil {
 		log.WithField("tag", c.tag).Error("reload after cert renew: delete node failed: ", err)
+		c.rebuildPending = true
 		c.apiClient.ResetNodeEtag()
 		return nil
 	}
 	if err := c.server.AddNode(c.tag, c.info, c.Options); err != nil {
 		log.WithField("tag", c.tag).Error("reload after cert renew: add node failed: ", err)
+		c.rebuildPending = true
 		c.apiClient.ResetNodeEtag()
 		return nil
 	}
@@ -84,6 +86,7 @@ func (c *Controller) renewCertTask() error {
 		// zero users, but c.userList already matches the panel, so
 		// a user-list refetch diffs to nothing and never re-adds
 		// them. Forcing a node reload re-adds the full list.
+		c.rebuildPending = true
 		c.apiClient.ResetNodeEtag()
 	}
 	return nil

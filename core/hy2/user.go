@@ -97,6 +97,16 @@ func (h *Hysteria2) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeIn
 }
 
 func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
+	return h.readTraffic(tag, reset, nil)
+}
+
+// DrainFinalTraffic ignores the periodic reporting threshold only for
+// counters that are about to be removed. A nil UID set means all users.
+func (h *Hysteria2) DrainFinalTraffic(tag string, uids map[int]bool) ([]panel.UserTraffic, error) {
+	return h.readTraffic(tag, true, func(uid int) bool { return uids == nil || uids[uid] })
+}
+
+func (h *Hysteria2) readTraffic(tag string, reset bool, final func(int) bool) ([]panel.UserTraffic, error) {
 	n, ok := h.getNode(tag)
 	if !ok {
 		return nil, nil
@@ -130,7 +140,14 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 			var up, down int64
 			if reset {
 				var ok bool
-				up, down, ok = traffic.DrainAbove(hook.ReportMinTrafficBytes)
+				minBytes := hook.ReportMinTrafficBytes
+				if final != nil {
+					if !final(uid) {
+						return true
+					}
+					minBytes = 0
+				}
+				up, down, ok = traffic.DrainAbove(minBytes)
 				if !ok {
 					return true
 				}

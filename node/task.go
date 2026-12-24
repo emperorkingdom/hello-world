@@ -8,7 +8,6 @@ import (
 	"github.com/emperorkingdom/hello-world/common/task"
 	"github.com/emperorkingdom/hello-world/conf"
 	vCore "github.com/emperorkingdom/hello-world/core"
-	"github.com/emperorkingdom/hello-world/limiter"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -233,73 +232,19 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if c.closed {
 		return nil
 	}
+	if newN == nil && c.rebuildPending {
+		// In particular, a 304 (or a reverted panel change) does not
+		// imply the core still has the last committed users.
+		newN = c.info
+	}
 	if newN != nil {
-		c.info = newN
-		// nodeInfo changed
-		if newU != nil {
-			c.userList = newU
-		}
-		// Keep c.traffic across the reload: resetting it here threw
-		// away dynamic-limit progress, and the drain below refills
-		// only the latest chunk. Entries for users who left are
-		// pruned by SpeedChecker.
-		// Drain counted traffic before deleting the node so it can
-		// still be reported on the next push.
-		c.drainTrafficToPending()
-		oldTag := c.tag
-		log.WithField("tag", c.tag).Info("Node changed, reload")
-		err = c.server.DelNode(c.tag)
-		if err != nil {
-			// Do not panic the whole process for one node; keep the
-			// old node running and retry on the next pull. Note the
-			// panel etag was already committed, so force re-fetch by
-			// relying on user-list changes; log loudly.
-			c.logPanelFailure("apply-del-node", c.tag, err, "Delete node failed, will retry next pull")
+		if err := c.replaceNode(newN, newU, newA); err != nil {
+			c.logPanelFailure("apply-node", c.tag, err, "Node update failed, retrying next pull")
 			c.apiClient.ResetNodeEtag()
+			c.apiClient.ResetUserEtag()
 			return nil
 		}
-		if len(c.Options.Name) == 0 {
-			c.tag = c.buildNodeTag(newN)
-		}
-		// Always rebuild the limiter with the fresh user list. With a
-		// custom Name this was skipped before, freezing the user set.
-		limiter.DeleteLimiter(oldTag)
-		c.limiter = limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, newA)
-		c.limiter.SetAliveList(newA)
-		// Update rule
-		err = c.limiter.UpdateRule(&newN.Rules)
-		if err != nil {
-			c.logPanelFailure("apply-rule", c.tag, err, "Update Rule failed")
-			c.apiClient.ResetNodeEtag()
-			return nil
-		}
-
-		// check cert
-		if newN.Security == panel.Tls {
-			err = c.requestCert()
-			if err != nil {
-				c.logPanelFailure("apply-cert", c.tag, err, "Request cert failed")
-				c.apiClient.ResetNodeEtag()
-				return nil
-			}
-		}
-		// add new node
-		err = c.server.AddNode(c.tag, newN, c.Options)
-		if err != nil {
-			c.logPanelFailure("apply-add-node", c.tag, err, "Add node failed")
-			c.apiClient.ResetNodeEtag()
-			return nil
-		}
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
-			Tag:      c.tag,
-			Users:    c.userList,
-			NodeInfo: newN,
-		})
-		if err != nil {
-			c.logPanelFailure("apply-add-users", c.tag, err, "Add users failed")
-			c.apiClient.ResetNodeEtag()
-			return nil
-		}
+		c.rebuildPending = false
 		c.ensureRenewCertTask(newN)
 		// Check interval (normalized: a panel value of 0/1s must not
 		// turn into a tight poll/report loop)
@@ -317,7 +262,8 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// exit
 		return nil
 	}
-	c.limiter.SetAliveList(newA)
+	// Use the latest panel counts after applying any user replacements.
+	defer c.limiter.SetAliveList(newA)
 	// node no changed, check users. newU == nil means 304 unchanged;
 	// an empty non-nil list means every user expired / ran out of
 	// traffic and all of them must be deleted below.
@@ -326,11 +272,12 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	}
 	deleted, added := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
-		c.drainTrafficToPending()
+		c.drainTrafficToPending(deleted...)
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
 			c.logPanelFailure("apply-del-users", c.tag, err, "Delete users failed")
 			c.apiClient.ResetUserEtag()
+			c.rebuildPending = true
 			return nil
 		}
 	}
@@ -344,6 +291,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		if err != nil {
 			c.logPanelFailure("apply-add-users", c.tag, err, "Add users failed")
 			c.apiClient.ResetUserEtag()
+			c.rebuildPending = true
 			return nil
 		}
 	}

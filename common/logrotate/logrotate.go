@@ -65,7 +65,20 @@ func resolvePath(path string) string {
 		}
 		return resolved
 	}
+	// The log may not exist yet. Resolve the nearest existing parent
+	// so the registry key is unchanged after New creates the file.
 	if abs, err := filepath.Abs(path); err == nil {
+		dir, suffix := filepath.Dir(abs), filepath.Base(abs)
+		for {
+			if parent, err := filepath.EvalSymlinks(dir); err == nil {
+				return filepath.Join(parent, suffix)
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+			suffix = filepath.Join(filepath.Base(dir), suffix)
+			dir = filepath.Dir(dir)
+		}
 		return abs
 	}
 	return path

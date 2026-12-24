@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/emperorkingdom/hello-world/api/panel"
+	vCore "github.com/emperorkingdom/hello-world/core"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -190,12 +191,24 @@ func (c *Controller) accumulateDynamicTraffic(fresh []panel.UserTraffic) {
 // drainTrafficToPending moves currently counted traffic into the
 // pending buffer before users/node are deleted, so it is not lost.
 // Caller must hold c.mu.
-func (c *Controller) drainTrafficToPending() {
-	t, err := c.server.GetUserTrafficSlice(c.tag, true)
-	if err == nil && len(t) > 0 {
+func (c *Controller) drainTrafficToPending(users ...panel.UserInfo) error {
+	var ids map[int]bool
+	if len(users) > 0 {
+		ids = make(map[int]bool, len(users))
+		for _, u := range users {
+			ids[u.Id] = true
+		}
+	}
+	t, err := vCore.DrainFinalTraffic(c.server, c.tag, ids)
+	if err != nil {
+		log.WithField("tag", c.tag).WithError(err).Error("final counter read failed")
+		return err
+	}
+	if len(t) > 0 {
 		c.accumulateDynamicTraffic(t)
 		c.pendingTraffic = mergeTraffic(c.pendingTraffic, t)
 	}
+	return nil
 }
 
 func (c *Controller) reportUserTrafficTask() (err error) {
@@ -225,29 +238,24 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	}
 	c.reportWG.Add(1)
 	defer c.reportWG.Done()
-	drained, _ := c.server.GetUserTrafficSlice(c.tag, true)
+	drained, readErr := c.server.GetUserTrafficSlice(c.tag, true)
+	if readErr != nil {
+		log.WithField("tag", c.tag).WithError(readErr).Error("read traffic failed")
+	}
 	// Only the fresh drain feeds the dynamic-limit accumulator;
 	// pendingTraffic is a retry of already-counted traffic.
 	c.accumulateDynamicTraffic(drained)
-	userTraffic := mergeTraffic(c.pendingTraffic, drained)
-	c.pendingTraffic = nil
+	queue := c.takeTraffic(drained)
 	tag := c.tag
 	lim := c.limiter
 	minTraffic := c.Options.DeviceOnlineMinTraffic
 	c.mu.Unlock()
-	if len(userTraffic) > 0 {
-		err = c.apiClient.ReportUserTraffic(userTraffic)
-		if err != nil {
-			// Keep for next report instead of dropping drained traffic.
-			c.mu.Lock()
-			c.pendingTraffic = mergeTraffic(c.pendingTraffic, userTraffic)
-			c.mu.Unlock()
-			c.logPanelFailureLevel("traffic-report", tag, err,
-				"Report user traffic failed, will retry", log.InfoLevel)
-		} else {
-			log.WithField("tag", tag).Infof("Report %d users traffic", len(userTraffic))
-			log.WithField("tag", tag).Debugf("User traffic: %+v", userTraffic)
-		}
+	if err := c.pushTraffic(&queue); err != nil {
+		c.mu.Lock()
+		c.retryTraffic = queue.Retry
+		c.pendingTraffic = mergeTraffic(c.pendingTraffic, queue.Waiting)
+		c.mu.Unlock()
+		c.logPanelFailureLevel("traffic-report", tag, err, "Traffic report or checkpoint failed", log.InfoLevel)
 	}
 
 	if lim == nil {
@@ -269,17 +277,17 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		log.Print(err)
 	} else {
 		onlineCount := len(*onlineDevice)
-		// Only report user has traffic > 100kb to allow ping test
+		// Online eligibility counts this interval only. Missing rows have
+		// zero bytes, and replayed batches are not fresh usage.
 		var result []panel.OnlineUser
-		var nocountUID = make(map[int]struct{})
-		for _, traffic := range userTraffic {
-			total := traffic.Upload + traffic.Download
-			if total < int64(minTraffic*1000) {
-				nocountUID[traffic.UID] = struct{}{}
+		eligible := make(map[int]bool)
+		for _, traffic := range drained {
+			if traffic.Upload+traffic.Download >= minTraffic*1000 {
+				eligible[traffic.UID] = true
 			}
 		}
 		for _, online := range *onlineDevice {
-			if _, ok := nocountUID[online.UID]; !ok {
+			if minTraffic == 0 || eligible[online.UID] {
 				result = append(result, online)
 			}
 		}
@@ -306,7 +314,6 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		}
 	}
 
-	userTraffic = nil
 	return nil
 }
 

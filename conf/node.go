@@ -149,6 +149,7 @@ type Options struct {
 	SendIP                 string          `json:"SendIP"`
 	DeviceOnlineMinTraffic int64           `json:"DeviceOnlineMinTraffic"`
 	ReportMinTraffic       int64           `json:"ReportMinTraffic"`
+	TrafficStateDir        string          `json:"TrafficStateDir,omitempty"`
 	LimitConfig            LimitConfig     `json:"LimitConfig"`
 	RawOptions             json.RawMessage `json:"RawOptions"`
 	XrayOptions            *XrayOptions    `json:"XrayOptions"`
@@ -162,6 +163,18 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	err := json.Unmarshal(data, (*opt)(o))
 	if err != nil {
 		return err
+	}
+	// Older installers wrote MinReportTraffic. An explicit canonical
+	// value, including zero, takes precedence over that legacy spelling.
+	var thresholds struct {
+		Canonical *int64 `json:"ReportMinTraffic"`
+		Legacy    *int64 `json:"MinReportTraffic"`
+	}
+	if err := json.Unmarshal(data, &thresholds); err != nil {
+		return err
+	}
+	if thresholds.Canonical == nil && thresholds.Legacy != nil {
+		o.ReportMinTraffic = *thresholds.Legacy
 	}
 	if o.CertConfig != nil {
 		o.CertConfig.CertMode = strings.ToLower(strings.TrimSpace(o.CertConfig.CertMode))

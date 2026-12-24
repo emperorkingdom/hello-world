@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"strings"
 
 	"github.com/emperorkingdom/hello-world/common/exec"
@@ -15,10 +16,14 @@ var (
 	updateCommand = cobra.Command{
 		Use:   "update",
 		Short: "Update V2bX version",
-		Run: func(_ *cobra.Command, _ []string) {
-			exec.RunCommandStd("bash",
-				"<(curl -Ls https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh)",
-				targetVersion)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			const installer = "/usr/local/V2bX/install.sh"
+			p := osexec.CommandContext(cmd.Context(), "/bin/bash", installer, "--update", targetVersion)
+			p.Stdin, p.Stdout, p.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+			if err := p.Run(); err != nil {
+				return fmt.Errorf("update using %s: %w", installer, err)
+			}
+			return nil
 		},
 		Args: cobra.NoArgs,
 	}

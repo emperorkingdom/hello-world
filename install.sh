@@ -1,8 +1,8 @@
 #!/bin/bash
-# V2bX 后端管理脚本（Wei 定制版 v0.2.13-wei）
+# V2bX 后端管理脚本（Wei 定制版 v0.2.14-wei）
 # https://github.com/emperorkingdom/hello-world
 
-DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.13-wei/V2bX-wei-linux-amd64.tar.gz"
+DOWNLOAD_URL="https://github.com/emperorkingdom/hello-world/releases/download/v0.2.14-wei/V2bX-wei-linux-amd64.tar.gz"
 SCRIPT_URL="https://raw.githubusercontent.com/emperorkingdom/hello-world/master/install.sh"
 INSTALL_DIR="/usr/local/V2bX"
 CONFIG_DIR="/etc/V2bX"
@@ -60,7 +60,7 @@ download() { # download <url> <output>
     if command -v wget >/dev/null 2>&1; then
         wget -O "$2" "$1"
     elif command -v curl >/dev/null 2>&1; then
-        curl -L -o "$2" "$1"
+        curl -fL -o "$2" "$1"
     else
         msg_err "错误：需要 wget 或 curl"
         return 1
@@ -88,37 +88,89 @@ EOF
 }
 
 # 把管理脚本自身装到 /usr/local/bin/v2bx，以后输 v2bx 就弹菜单
-install_menu_cmd() {
-    if [ -f "$0" ] && [ "$0" != "$MENU_BIN" ]; then
-        cp -f "$0" "$MENU_BIN" 2>/dev/null && chmod +x "$MENU_BIN"
-    elif [ ! -f "$MENU_BIN" ]; then
-        download "$SCRIPT_URL" "$MENU_BIN" >/dev/null 2>&1 && chmod +x "$MENU_BIN"
-    fi
+# 在目标目录内暂存，校验通过后再原子替换。更新不写入 /etc。
+release_version() {
+    "$1" version | awk '$1 == "V2bX" && $2 ~ /^v[0-9]+(\.[0-9]+)+-wei$/ {print $2; exit}'
 }
 
-# 下载并解压二进制包（安装/更新共用）
-fetch_and_extract() {
-    local tmpdir
-    tmpdir=$(mktemp -d) || return 1
-    msg_step "==> 下载 V2bX 修复更新版..."
-    if ! download "$DOWNLOAD_URL" "$tmpdir/V2bX.tar.gz"; then
-        msg_err "下载失败"
-        rm -rf "$tmpdir"
-        return 1
+replace_file() {
+    local src="$1" dst="$2" tmp
+    tmp=$(mktemp "${dst}.new.XXXXXX") || return 1
+    if install -m 755 "$src" "$tmp" && mv -f "$tmp" "$dst"; then
+        return 0
     fi
-    msg_step "==> 解压到 $INSTALL_DIR ..."
-    mkdir -p "$INSTALL_DIR"
-    if ! tar -xzf "$tmpdir/V2bX.tar.gz" -C "$INSTALL_DIR"; then
-        msg_err "解压失败"
-        rm -rf "$tmpdir"
-        return 1
-    fi
-    chmod +x "$BIN"
-    rm -rf "$tmpdir"
+    rm -f "$tmp"
+    return 1
 }
 
+fetch_and_extract() (
+    local url="${1:-$DOWNLOAD_URL}" target="${2:-}" stage archive expected actual current next backup
+    local running=0
+    archive="V2bX-wei-linux-amd64.tar.gz"
+    stage=$(mktemp -d) || return 1
+    trap 'rm -rf "$stage"' EXIT
+    download "$url" "$stage/$archive" || return 1
+    download "$url.sha256" "$stage/checksum" || return 1
+    expected=$(awk 'NR==1 {print $1}' "$stage/checksum")
+    actual=$(sha256sum "$stage/$archive" | awk '{print $1}')
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$actual" != "$expected" ]; then
+        msg_err "校验失败，保留原版本"
+        return 1
+    fi
+    tar -xzf "$stage/$archive" -C "$stage" V2bX install.sh config.json || return 1
+    chmod 755 "$stage/V2bX" || return 1
+    bash -n "$stage/install.sh" || return 1
+    next=$(release_version "$stage/V2bX")
+    if [ -z "$next" ] || { [ -n "$target" ] && [ "$target" != "$next" ]; }; then
+        msg_err "无法确认发布包版本"
+        return 1
+    fi
+    mkdir -p "$INSTALL_DIR" "$(dirname "$MENU_BIN")" || return 1
+    if is_installed; then
+        current=$(release_version "$BIN")
+        if [ -z "$current" ] || [ "$(printf '%s\n' "${current%-wei}" "${next%-wei}" | sort -V | head -n1)" != "${current%-wei}" ]; then
+            msg_err "无法识别当前版本或检测到降级，停止更新"
+            return 1
+        fi
+        msg_step "$current → $next"
+        is_running && running=1
+    fi
+    backup=$(mktemp -d "$INSTALL_DIR/backup.XXXXXXXX") || return 1
+    for name in V2bX install.sh config.json; do
+        if [ -f "$INSTALL_DIR/$name" ]; then cp -p "$INSTALL_DIR/$name" "$backup/$name" || return 1; fi
+    done
+    if [ -f "$MENU_BIN" ]; then cp -p "$MENU_BIN" "$backup/menu" || return 1; fi
+    msg_step "回滚文件保存在 $backup"
+    rollback_file() {
+        if [ -f "$1" ]; then cp -p "$1" "$2.rollback" && mv -f "$2.rollback" "$2"
+        else rm -f "$2"; fi
+    }
+    rollback() {
+        local failed=0
+        for name in V2bX install.sh config.json; do
+            rollback_file "$backup/$name" "$INSTALL_DIR/$name" || failed=1
+        done
+        rollback_file "$backup/menu" "$MENU_BIN" || failed=1
+        if [ "$running" = 1 ]; then systemctl restart V2bX || failed=1; fi
+        if [ "$failed" = 0 ]; then msg_err "更新失败，已回滚"
+        else msg_err "回滚未完成，请检查 $backup"; fi
+    }
+    if ! replace_file "$stage/V2bX" "$BIN" ||
+       ! replace_file "$stage/install.sh" "$INSTALL_DIR/install.sh" ||
+       ! replace_file "$stage/install.sh" "$MENU_BIN" ||
+       ! install -m 644 "$stage/config.json" "$INSTALL_DIR/config.json"; then
+        rollback
+        return 1
+    fi
+    if [ "$running" = 1 ]; then
+        if ! systemctl restart V2bX || ! sleep 3 || ! is_running; then
+            rollback
+            return 1
+        fi
+    fi
+    msg_ok "已安装 $next"
+)
 
-# 内嵌示例配置：包内 config.json 缺失时也能生成（与 example/config.json 一致）
 write_example_config() { # write_example_config <目标路径>
     cat > "$1" <<'V2BX_EXAMPLE_EOF'
 {
@@ -148,11 +200,11 @@ write_example_config() { # write_example_config <目标路径>
       "ApiKey": "test",
       "NodeID": 33,
       "NodeType": "shadowsocks",
-      "Timeout": 30,
+      "Timeout": 10,
       "ListenIP": "0.0.0.0",
       "SendIP": "0.0.0.0",
       "DeviceOnlineMinTraffic": 200,
-      "MinReportTraffic": 0,
+      "ReportMinTraffic": 0,
       "TCPFastOpen": false,
       "SniffEnabled": true,
       "CertConfig": {
@@ -197,7 +249,6 @@ do_install() {
     msg_step "==> 写入 systemd 服务..."
     write_service
     systemctl enable V2bX
-    install_menu_cmd
     echo ""
     msg_ok "安装完成。版本信息："
     "$BIN" version || true
@@ -209,14 +260,17 @@ do_install() {
 do_update() {
     check_root || return
     check_arch || return
-    fetch_and_extract || return
-    install_menu_cmd
-    msg_ok "更新完成。版本信息："
-    "$BIN" version || true
-    if is_running; then
-        msg_step "==> 重启 V2bX ..."
-        systemctl restart V2bX
+    is_installed || { msg_err "请先安装 V2bX"; return 1; }
+    local target="${1:-}" base="https://github.com/emperorkingdom/hello-world/releases"
+    if [ -z "$target" ]; then
+        base="$base/latest/download"
+    elif [[ "$target" =~ ^v[0-9]+(\.[0-9]+)+-wei$ ]]; then
+        base="$base/download/$target"
+    else
+        msg_err "无效的版本号"
+        return 1
     fi
+    fetch_and_extract "$base/V2bX-wei-linux-amd64.tar.gz" "$target"
 }
 
 do_uninstall() {
@@ -387,11 +441,11 @@ do_gen_config() {
       "ApiKey": "$(json_escape "$api_key")",
       "NodeID": $node_id,
       "NodeType": "$node_type",
-      "Timeout": 30,
+      "Timeout": 10,
       "ListenIP": "0.0.0.0",
       "SendIP": "0.0.0.0",
       "DeviceOnlineMinTraffic": 200,
-      "MinReportTraffic": 0,
+      "ReportMinTraffic": 0,
       "TCPFastOpen": false,
       "SniffEnabled": true,
       "CertConfig": {
@@ -565,6 +619,10 @@ show_menu() {
 }
 
 main() {
+    if [ "${1:-}" = "--update" ]; then
+        do_update "${2:-}"
+        return $?
+    fi
     # 非交互环境（管道/重定向）不要死等输入
     if [ ! -t 0 ]; then
         echo "V2bX 后端管理脚本需要交互终端运行。"

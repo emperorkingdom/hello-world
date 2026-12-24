@@ -22,3 +22,14 @@ type Core interface {
 	Protocols() []string
 	Type() string
 }
+
+// DrainFinalTraffic is optional for third-party cores. Keep their existing
+// reset behavior until they implement a dedicated final drain.
+func DrainFinalTraffic(c Core, tag string, uids map[int]bool) ([]panel.UserTraffic, error) {
+	if d, ok := c.(interface {
+		DrainFinalTraffic(string, map[int]bool) ([]panel.UserTraffic, error)
+	}); ok {
+		return d.DrainFinalTraffic(tag, uids)
+	}
+	return c.GetUserTrafficSlice(tag, true)
+}

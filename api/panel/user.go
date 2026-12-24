@@ -87,11 +87,7 @@ func (l *limitReader) Read(p []byte) (int, error) {
 }
 
 // drainAndClose discards the unread tail of body and closes it.
-// GetUserList streams the decode and stops at the end of the users
-// array/object, so without draining, net/http cannot return the
-// connection to the idle pool (it only slurps up to 2KB on Close)
-// and every pull paid a fresh TCP+TLS handshake despite resty's
-// keep-alive transport.
+// On early errors a bounded drain lets the HTTP transport reuse the connection.
 func drainAndClose(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
 	_ = body.Close()
@@ -616,11 +612,11 @@ func int64ToChildren(v uint64) int {
 // scan stopped at the first "users" string anywhere in the stream,
 // so a preceding field like {"message":"users",...} or a nested
 // object with a "users" key broke (or hijacked) the decode. The
-// returned slice is always non-nil; "users":null means empty. The
-// caller drains whatever follows the users array (closing brace,
-// trailing fields) for connection reuse.
+// returned slice is always non-nil; "users":null means empty.
 func decodeUsersJSON(body io.Reader) ([]UserInfo, error) {
-	dec := jsontext.NewDecoder(body)
+	// Keep the first users list, as the MessagePack path does. Still
+	// consume and validate duplicate fields after the selected list.
+	dec := jsontext.NewDecoder(body, jsontext.AllowDuplicateNames(true))
 	tok, err := dec.ReadToken()
 	if err != nil {
 		return nil, fmt.Errorf("decode user list error: %w", err)
@@ -634,6 +630,19 @@ func decodeUsersJSON(body io.Reader) ([]UserInfo, error) {
 	}
 	if !found {
 		return nil, fmt.Errorf(`decode user list error: no "users" field`)
+	}
+	// The scanner returns as soon as it has the first list. Validate the
+	// rest of this document before committing the ETag or replacing users.
+	for dec.StackDepth() > 0 {
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, fmt.Errorf("incomplete user list: %w", err)
+		}
+	}
+	if _, err := dec.ReadToken(); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("unexpected second JSON value after user list")
+		}
+		return nil, fmt.Errorf("read user list trailer: %w", err)
 	}
 	return users, nil
 }
@@ -694,7 +703,7 @@ func scanUsersObject(dec *jsontext.Decoder) (users []UserInfo, found bool, err e
 			// every user object into a fresh []byte and re-scanned
 			// it, roughly doubling decode allocations.
 			var u UserInfo
-			if err := json.UnmarshalDecode(dec, &u); err != nil {
+			if err := json.UnmarshalDecode(dec, &u, jsontext.AllowDuplicateNames(false)); err != nil {
 				return nil, false, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
 			}
 			users = append(users, u)
@@ -807,6 +816,12 @@ func saturatingAdd(a, b int64) int64 {
 
 // ReportUserTraffic reports the user traffic
 func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
+	return c.ReportTrafficBatch(userTraffic, "")
+}
+
+// ReportTrafficBatch preserves the existing UniProxy body. A cooperating
+// panel can deduplicate retries by node ID + Idempotency-Key.
+func (c *Client) ReportTrafficBatch(userTraffic []UserTraffic, key string) error {
 	data := marshalUserTraffic(userTraffic)
 	const path = "/api/v1/server/UniProxy/push"
 	// The push endpoint has no idempotency key: resty's automatic
@@ -814,7 +829,11 @@ func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
 	// the first attempt but the response was lost, double-counting
 	// it. Disable retry for this request; the caller keeps failed
 	// traffic in its pending buffer and re-reports next cycle.
-	r, err := c.client.R().
+	req := c.client.R()
+	if key != "" {
+		req.SetHeader("Idempotency-Key", key)
+	}
+	r, err := req.
 		SetBody(data).
 		// []byte body: resty does not infer a JSON content type
 		// (it sent text/plain), and ForceContentType only controls

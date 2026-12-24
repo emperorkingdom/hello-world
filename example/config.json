@@ -25,11 +25,11 @@
       "ApiKey": "test",
       "NodeID": 33,
       "NodeType": "shadowsocks",
-      "Timeout": 30,
+      "Timeout": 10,
       "ListenIP": "0.0.0.0",
       "SendIP": "0.0.0.0",
       "DeviceOnlineMinTraffic": 200,
-      "MinReportTraffic": 0,
+      "ReportMinTraffic": 0,
       "TCPFastOpen": false,
       "SniffEnabled": true,
       "CertConfig": {

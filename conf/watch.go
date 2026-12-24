@@ -67,6 +67,31 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 			log.WithField("dir", dir).Warn("watch dir does not exist yet, will retry")
 		}
 	}
+	// Some backends miss writes after a directory replacement. Sample
+	// only the configured targets, and capture the initial state before
+	// returning so an immediate edit cannot become the baseline.
+	files := make(map[string]os.FileInfo, len(targets))
+	for name := range targets {
+		files[name], _ = os.Stat(name)
+	}
+	checkFiles := func() bool {
+		changed := false
+		for name, old := range files {
+			current, err := os.Stat(name)
+			if err != nil {
+				if os.IsNotExist(err) && old != nil {
+					files[name] = nil
+					changed = true
+				}
+				continue
+			}
+			if old == nil || !os.SameFile(old, current) || old.Size() != current.Size() || !old.ModTime().Equal(current.ModTime()) {
+				files[name] = current
+				changed = true
+			}
+		}
+		return changed
+	}
 	go func() {
 		defer watcher.Close()
 		// recheckDirs re-adds directories that vanished or were
@@ -123,14 +148,15 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 		for {
 			select {
 			case <-ticker.C:
-				if recheckDirs() {
+				dirsChanged := recheckDirs()
+				if checkFiles() || dirsChanged {
 					schedule()
 				}
 			case e, ok := <-watcher.Events:
 				if !ok {
 					return
 				}
-				if e.Has(fsnotify.Chmod) {
+				if e.Op == fsnotify.Chmod {
 					continue
 				}
 				name := strings.TrimSuffix(e.Name, "~")
@@ -141,6 +167,7 @@ func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) 
 				if !targets[abs] {
 					continue
 				}
+				files[abs], _ = os.Stat(abs)
 				schedule()
 			case <-timerCh:
 				timerCh = nil

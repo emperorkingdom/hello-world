@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -28,6 +29,8 @@ type Controller struct {
 	// reportWG.
 	mu     sync.Mutex
 	closed bool
+	// A partial core update invalidates userList as a diff baseline.
+	rebuildPending bool
 	// closeDone is closed when the first Close() finishes; a second
 	// (or concurrent) Close waits on it and returns nil instead of
 	// deleting the node / reporting traffic twice.
@@ -65,8 +68,8 @@ type Controller struct {
 	tag      string
 	limiter  *limiter.Limiter
 	traffic  map[string]int64
-	// pendingTraffic holds drained traffic whose report to the panel
-	// failed; it is merged into the next report instead of being lost.
+	// Keep an unacknowledged batch separate from fresh counters.
+	retryTraffic   *trafficBatch
 	pendingTraffic []panel.UserTraffic
 	// pendingOnline holds online-user IPs whose report failed
 	// (panel unreachable); merged into the next report so online
@@ -99,6 +102,9 @@ func NewController(server vCore.Core, api *panel.Client, config *conf.Options) *
 
 // Start implement the Start() function of the service interface
 func (c *Controller) Start() error {
+	if err := c.restoreTraffic(); err != nil {
+		return fmt.Errorf("restore pending traffic: %w", err)
+	}
 	// First fetch Node Info
 	var err error
 	node, err := c.apiClient.GetNodeInfo()
@@ -223,27 +229,19 @@ func (c *Controller) Close() error {
 	if c.onlineIpReportPeriodic != nil {
 		c.onlineIpReportPeriodic.Close()
 	}
-	// Best-effort final traffic report: without it, everything since
-	// the last push (plus any pending retry buffer, including a
-	// just-failed in-flight report merged back above) is lost on
-	// every shutdown and config reload.
-	c.drainTrafficToPending()
-	if len(c.pendingTraffic) > 0 {
-		if err := c.apiClient.ReportUserTraffic(c.pendingTraffic); err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("final traffic report on close failed")
-		} else {
-			c.pendingTraffic = nil
-		}
+	drainErr := c.drainTrafficToPending()
+	queue := c.takeTraffic(nil)
+	reportErr := c.pushTraffic(&queue)
+	c.retryTraffic, c.pendingTraffic = queue.Retry, queue.Waiting
+	if reportErr != nil {
+		log.WithField("tag", c.tag).WithError(reportErr).Error("final traffic report on close failed")
 	}
 	limiter.DeleteLimiter(c.tag)
-	err := c.server.DelNode(c.tag)
-	if err != nil {
-		return fmt.Errorf("del node error: %s", err)
+	delErr := c.server.DelNode(c.tag)
+	if delErr != nil {
+		delErr = fmt.Errorf("del node error: %w", delErr)
 	}
-	return nil
+	return errors.Join(drainErr, reportErr, delErr)
 }
 
 func (c *Controller) buildNodeTag(node *panel.NodeInfo) string {

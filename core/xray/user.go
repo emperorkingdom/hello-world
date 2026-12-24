@@ -94,6 +94,16 @@ func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) e
 }
 
 func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
+	return x.readTraffic(tag, reset, nil)
+}
+
+// DrainFinalTraffic ignores the periodic reporting threshold only for
+// counters that are about to be removed. A nil UID set means all users.
+func (x *Xray) DrainFinalTraffic(tag string, uids map[int]bool) ([]panel.UserTraffic, error) {
+	return x.readTraffic(tag, true, func(uid int) bool { return uids == nil || uids[uid] })
+}
+
+func (x *Xray) readTraffic(tag string, reset bool, final func(int) bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
 	if x.dispatcher == nil {
 		return nil, nil
@@ -113,7 +123,14 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 			var up, down int64
 			if reset {
 				var ok bool
-				up, down, ok = traffic.DrainAbove(x.nodeReportMinTrafficBytes[tag])
+				minBytes := x.nodeReportMinTrafficBytes[tag]
+				if final != nil {
+					if !final(uid) {
+						return true
+					}
+					minBytes = 0
+				}
+				up, down, ok = traffic.DrainAbove(minBytes)
 				if !ok {
 					return true
 				}

@@ -237,9 +237,11 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 // deleted, later step failed) cannot get stuck forever.
 func (s *Selector) DelNode(tag string) error {
 	if t, e := s.nodes.Load(tag); e {
-		err := t.(Core).DelNode(tag)
+		// A partial failure must remain addressable on the next pull.
+		if err := t.(Core).DelNode(tag); err != nil {
+			return err
+		}
 		s.nodes.Delete(tag)
-		return err
 	}
 	return nil
 }
@@ -258,6 +260,14 @@ func (s *Selector) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraf
 		return nil, fmt.Errorf("node %q not found", tag)
 	}
 	return t.(Core).GetUserTrafficSlice(tag, reset)
+}
+
+func (s *Selector) DrainFinalTraffic(tag string, uids map[int]bool) ([]panel.UserTraffic, error) {
+	t, ok := s.nodes.Load(tag)
+	if !ok {
+		return nil, fmt.Errorf("node %q not found", tag)
+	}
+	return DrainFinalTraffic(t.(Core), tag, uids)
 }
 
 func (s *Selector) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {

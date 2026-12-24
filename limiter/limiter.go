@@ -66,6 +66,17 @@ func (l *Limiter) SetAliveList(m map[int]int) {
 	l.mu.Unlock()
 }
 
+// AliveSnapshot copies device counts without sharing a mutable map across reloads.
+func (l *Limiter) AliveSnapshot() map[int]int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	result := make(map[int]int, len(l.AliveList))
+	for uid, n := range l.AliveList {
+		result[uid] = n
+	}
+	return result
+}
+
 func (l *Limiter) aliveCount(uid int) int {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -98,6 +109,13 @@ func (u *UserLimitInfo) dynamicExpired(now time.Time) bool {
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
+	info := NewLimiter(tag, l, users, aliveList)
+	RegisterLimiter(tag, info)
+	return info
+}
+
+// NewLimiter prepares a replacement without publishing it to live handlers.
+func NewLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
 	if l == nil {
 		l = &conf.LimitConfig{}
 	}
@@ -131,6 +149,10 @@ func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveLi
 		info.UserLimitInfo.Store(format.UserTag(tag, users[i].Uuid), userLimit)
 	}
 	info.UUIDtoUID = uuidmap
+	return info
+}
+
+func RegisterLimiter(tag string, info *Limiter) {
 	limitLock.Lock()
 	if limiter == nil {
 		// Init() is called at startup, but a nil map here would
@@ -139,7 +161,6 @@ func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveLi
 	}
 	limiter[tag] = info
 	limitLock.Unlock()
-	return info
 }
 
 func GetLimiter(tag string) (info *Limiter, err error) {
@@ -166,13 +187,21 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 	}
 	// onlineMu: a concurrent CheckLimit must not add an IP to the
 	// per-user map being deleted here (orphaned online entry).
+	// A speed/device limit change is represented as delete + add. Keep
+	// device counts for retained IDs even if the alive request failed.
+	retained := make(map[int]struct{}, len(added))
+	for _, user := range added {
+		retained[user.Id] = struct{}{}
+	}
 	l.onlineMu.Lock()
 	for i := range deleted {
 		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
 		delete(l.UUIDtoUID, deleted[i].Uuid)
-		delete(l.AliveList, deleted[i].Id)
+		if _, ok := retained[deleted[i].Id]; !ok {
+			delete(l.AliveList, deleted[i].Id)
+		}
 	}
 	l.onlineMu.Unlock()
 	for i := range added {

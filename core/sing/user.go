@@ -162,6 +162,16 @@ func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int6
 }
 
 func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
+	return b.readTraffic(tag, reset, nil)
+}
+
+// DrainFinalTraffic ignores the periodic reporting threshold only for
+// counters that are about to be removed. A nil UID set means all users.
+func (b *Sing) DrainFinalTraffic(tag string, uids map[int]bool) ([]panel.UserTraffic, error) {
+	return b.readTraffic(tag, true, func(uid int) bool { return uids == nil || uids[uid] })
+}
+
+func (b *Sing) readTraffic(tag string, reset bool, final func(int) bool) ([]panel.UserTraffic, error) {
 	trafficSlice := make([]panel.UserTraffic, 0)
 	b.users.mapLock.RLock()
 	defer b.users.mapLock.RUnlock()
@@ -178,7 +188,14 @@ func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 			var up, down int64
 			if reset {
 				var ok bool
-				up, down, ok = traffic.DrainAbove(b.nodeReportMinTrafficBytes[tag])
+				minBytes := b.nodeReportMinTrafficBytes[tag]
+				if final != nil {
+					if !final(uid) {
+						return true
+					}
+					minBytes = 0
+				}
+				up, down, ok = traffic.DrainAbove(minBytes)
 				if !ok {
 					return true
 				}
