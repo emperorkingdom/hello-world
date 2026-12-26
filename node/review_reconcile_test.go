@@ -75,8 +75,7 @@ func reviewSetup(t *testing.T, reply func(string, http.ResponseWriter, *http.Req
 	c.tag = tag
 	c.info = &panel.NodeInfo{Type: "vless", Id: 1, Common: &panel.CommonNode{ServerPort: 443}}
 	c.userList = []panel.UserInfo{{Id: 7, Uuid: "demo", SpeedLimit: 10}}
-	c.aliveMap = map[int]int{7: 2}
-	c.limiter = limiter.AddLimiter(tag, &c.LimitConfig, c.userList, c.aliveMap)
+	c.limiter = limiter.AddLimiter(tag, &c.LimitConfig, c.userList, map[int]int{7: 2})
 	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
 	return c, f
 }

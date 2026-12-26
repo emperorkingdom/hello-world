@@ -21,15 +21,15 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)
+var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer)
 
 func init() {
-	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
+	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer) {
 		tlsConn, loaded := N.CastReader[*tls.Conn](conn)
 		if !loaded {
 			return
 		}
-		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), uintptr(unsafe.Pointer(tlsConn))
+		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), unsafe.Pointer(tlsConn)
 	})
 }
 
@@ -70,7 +70,7 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	var (
 		loaded         bool
 		reflectType    reflect.Type
-		reflectPointer uintptr
+		reflectPointer unsafe.Pointer
 		netConn        net.Conn
 	)
 	for _, tlsCreator := range tlsRegistry {
@@ -82,17 +82,24 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	if !loaded {
 		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
 	}
-	input, _ := reflectType.FieldByName("input")
-	rawInput, _ := reflectType.FieldByName("rawInput")
+	// Keep the TLS object visible to the GC through pointer arithmetic.
+	// These are private fields. Reject unknown layouts before reading them.
+	input, hasInput := reflectType.FieldByName("input")
+	rawInput, hasRaw := reflectType.FieldByName("rawInput")
+	if !hasInput || !hasRaw || len(input.Index) != 1 || len(rawInput.Index) != 1 ||
+		input.Type != reflect.TypeOf(bytes.Reader{}) ||
+		(rawInput.Type != reflect.TypeOf(bytes.Buffer{}) && rawInput.Type != reflect.TypeOf((*bytes.Buffer)(nil))) {
+		return nil, E.New("vision: unsupported TLS input layout: ", reflectType)
+	}
 	return &VisionConn{
 		Conn:        conn,
 		reader:      bufio.NewChunkReader(conn, xrayChunkSize),
 		writer:      bufio.NewVectorisedWriter(conn),
-		input:       (*bytes.Reader)(unsafe.Pointer(reflectPointer + input.Offset)),
-		rawInput:    unsafe.Pointer(reflectPointer + rawInput.Offset),
+		input:       (*bytes.Reader)(unsafe.Add(reflectPointer, input.Offset)),
+		rawInput:    unsafe.Add(reflectPointer, rawInput.Offset),
 		rawInputPtr: rawInput.Type.Kind() == reflect.Pointer,
-		netConn:  netConn,
-		logger:   logger,
+		netConn:     netConn,
+		logger:      logger,
 
 		userUUID:               userUUID,
 		numberOfPacketToFilter: 8,

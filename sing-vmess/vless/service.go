@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing/common/auth"
@@ -19,6 +20,7 @@ import (
 )
 
 type Service[T comparable] struct {
+	usersMu  sync.RWMutex
 	userMap  map[[16]byte]T
 	userFlow map[T]string
 	logger   logger.Logger
@@ -38,8 +40,8 @@ func NewService[T comparable](logger logger.Logger, handler Handler) *Service[T]
 }
 
 func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowList []string) {
-	userMap := make(map[[16]byte]T)
-	userFlowMap := make(map[T]string)
+	userMap := make(map[[16]byte]T, len(userList))
+	userFlowMap := make(map[T]string, len(userList))
 	for i, userName := range userList {
 		userID, err := uuid.FromString(userUUIDList[i])
 		if err != nil {
@@ -48,8 +50,10 @@ func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowLi
 		userMap[userID] = userName
 		userFlowMap[userName] = userFlowList[i]
 	}
+	s.usersMu.Lock()
 	s.userMap = userMap
 	s.userFlow = userFlowMap
+	s.usersMu.Unlock()
 }
 
 func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
@@ -57,12 +61,15 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	if err != nil {
 		return err
 	}
+	// Capture the identity and its flow from the same published generation.
+	s.usersMu.RLock()
 	user, loaded := s.userMap[request.UUID]
+	userFlow := s.userFlow[user]
+	s.usersMu.RUnlock()
 	if !loaded {
 		return E.New("unknown UUID: ", uuid.FromBytesOrNil(request.UUID[:]))
 	}
 	ctx = auth.ContextWithUser(ctx, user)
-	userFlow := s.userFlow[user]
 	if request.Flow == FlowVision && request.Command == vmess.NetworkUDP {
 		return E.New(FlowVision, " flow does not support UDP")
 	} else if request.Flow != userFlow {

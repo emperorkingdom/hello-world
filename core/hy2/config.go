@@ -671,6 +671,7 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	return &server.Config{
 		TLSConfig:             *tls,
 		QUICConfig:            *quic,
+		StatelessResetKey:     reloadKeys.forListener(conn.LocalAddr()),
 		Conn:                  conn,
 		RequestHook:           sniff,
 		Outbound:              &limitOutbound{tag: n.Tag, next: Outbound},

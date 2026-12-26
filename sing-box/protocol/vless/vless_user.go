@@ -3,6 +3,7 @@ package vless
 import (
 	"io"
 
+	"github.com/sagernet/sing-box/common/userlist"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	N "github.com/sagernet/sing/common/network"
@@ -80,20 +81,9 @@ func (h *Inbound) updateService(users []option.VLESSUser) {
 func (h *Inbound) AddUsers(users []option.VLESSUser) error {
 	h.usersMu.Lock()
 	defer h.usersMu.Unlock()
-	merged := make([]option.VLESSUser, len(h.users))
-	copy(merged, h.users)
-	for _, user := range users {
-		// De-duplicate by identity and by UUID: re-adding an existing
-		// user replaces the old entry instead of stacking duplicates.
-		identity := userIdentity(user)
-		kept := merged[:0]
-		for _, existing := range merged {
-			if userIdentity(existing) != identity && existing.UUID != user.UUID {
-				kept = append(kept, existing)
-			}
-		}
-		merged = append(kept, user)
-	}
+	merged := userlist.Merge(h.users, users, func(u option.VLESSUser) (string, string) {
+		return userIdentity(u), u.UUID
+	})
 	h.updateService(merged)
 	h.commitUsersLocked(merged)
 	return nil

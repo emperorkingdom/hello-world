@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/emperorkingdom/hello-world/api/panel"
 	log "github.com/sirupsen/logrus"
@@ -28,7 +29,17 @@ type trafficQueue struct {
 // Caller holds mu. The detached queue belongs to the single reporter.
 // Node changes can still drain new counters while its POST is in flight.
 func (c *Controller) takeTraffic(fresh []panel.UserTraffic) trafficQueue {
-	q := trafficQueue{Retry: c.retryTraffic, Waiting: mergeTraffic(c.pendingTraffic, fresh)}
+	q := trafficQueue{Retry: c.retryTraffic}
+	switch {
+	case len(fresh) == 0:
+		q.Waiting = c.pendingTraffic
+	case len(c.pendingTraffic) == 0:
+		// The wire encoder already combines duplicate UIDs. Keep a detached
+		// snapshot for retries even if a third-party core reuses its slice.
+		q.Waiting = slices.Clone(fresh)
+	default:
+		q.Waiting = mergeTraffic(c.pendingTraffic, fresh)
+	}
 	c.retryTraffic, c.pendingTraffic = nil, nil
 	return q
 }

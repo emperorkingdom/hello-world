@@ -317,3 +317,32 @@ func TestGetNodeInfoActionValueTooLong(t *testing.T) {
 		t.Fatalf("err=%v, want action_value rejection", err)
 	}
 }
+
+func TestSanitizeDropsReferences(t *testing.T) {
+	rows := []UserInfo{{Id: 1, Uuid: "kept"}, {Id: 1, Uuid: "duplicate"}}
+	if got := sanitizeUsers(rows); len(got) != 1 || rows[1].Uuid != "" {
+		t.Fatal("discarded UUID retained")
+	}
+	rows = make([]UserInfo, 1000)
+	if got := sanitizeUsers(rows); got == nil || cap(got) != 0 {
+		t.Fatal("unexpected nil or retained backing array")
+	}
+}
+
+func TestFetchUserAliveDoesNotRetainPanelMap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"alive":{"7":2}}`))
+	}))
+	defer srv.Close()
+	c, err := New(&conf.ApiConfig{APIHost: srv.URL, Key: "mock", NodeType: "vless", NodeID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.FetchUserAlive()
+	if err != nil || got[7] != 2 || c.AliveMap.Alive != nil {
+		t.Fatal("fetch retained response", err)
+	}
+	if _, err = c.GetUserAlive(); err != nil || c.AliveMap.Alive[7] != 2 {
+		t.Fatal("legacy getter lost snapshot", err)
+	}
+}

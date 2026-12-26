@@ -1,7 +1,13 @@
 package node
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func Test_generateSelfSslCertificate(t *testing.T) {
-	t.Log(generateSelfSslCertificate("domain.com", "1.pem", "1.key"))
+	d := t.TempDir()
+	if err := generateSelfSslCertificate("domain.com", filepath.Join(d, "1.pem"), filepath.Join(d, "1.key")); err != nil {
+		t.Fatal(err)
+	}
 }

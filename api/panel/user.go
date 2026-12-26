@@ -198,6 +198,17 @@ func sanitizeUsers(users []UserInfo) []UserInfo {
 		}
 		out = append(out, u)
 	}
+	// Do not retain discarded UUID strings via the tail of the slice. A
+	// mostly-invalid response should not pin a large backing array either.
+	if dropped > 0 {
+		if len(out) < len(users)/2 {
+			compact := make([]UserInfo, len(out))
+			copy(compact, out)
+			out = compact
+		} else {
+			clear(users[len(out):])
+		}
+	}
 	if dropped > 0 && sanitizeWarnThrottle.allow() {
 		// Throttled: a panel without etag support re-sends the same
 		// bad rows every pull cycle, and this warning otherwise
@@ -722,6 +733,17 @@ func scanUsersObject(dec *jsontext.Decoder) (users []UserInfo, found bool, err e
 // returns (nil, err): callers keep previous alive data (nil map) but
 // the outage is visible in logs instead of silently swallowed.
 func (c *Client) GetUserAlive() (map[int]int, error) {
+	counts, err := c.FetchUserAlive()
+	if err == nil {
+		c.AliveMap = &AliveMap{Alive: counts}
+	}
+	return counts, err
+}
+
+// FetchUserAlive transfers ownership of the response to the caller.
+// Unlike GetUserAlive it does not retain the unfiltered panel-wide map
+// on the client after a node has selected its own users.
+func (c *Client) FetchUserAlive() (map[int]int, error) {
 	const path = "/api/v1/server/UniProxy/alivelist"
 	r, err := c.client.R().
 		ForceContentType("application/json").
@@ -757,7 +779,6 @@ func (c *Client) GetUserAlive() (map[int]int, error) {
 			alive.Alive[uid] = maxDeviceLimit
 		}
 	}
-	c.AliveMap = alive
 	return alive.Alive, nil
 }
 

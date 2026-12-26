@@ -24,7 +24,7 @@ func TestAuthenticateDeviceLimit(t *testing.T) {
 		{Id: 2, Uuid: "u2"},
 	}
 	limiter.AddLimiter("tag", &conf.LimitConfig{}, users, map[int]int{})
-	auth := &V2bX{Tag: "tag", usersMap: map[string]int{"u1": 1, "u2": 2}}
+	auth := &V2bX{Tag: "tag", usersMap: map[string]authUser{"u1": {uid: 1}, "u2": {uid: 2}}}
 
 	if ok, _ := auth.Authenticate(udpAddr("1.1.1.1"), "u1", 0); !ok {
 		t.Fatal("u1 first device rejected")

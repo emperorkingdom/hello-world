@@ -19,12 +19,37 @@ var _ server.Authenticator = &V2bX{}
 // authenticate on another node sharing the same core.
 type V2bX struct {
 	Tag      string
-	usersMap map[string]int
+	usersMap map[string]authUser
 	mutex    sync.RWMutex
 }
 
+type authUser struct {
+	uid int
+	// Construct once per active user, not once per QUIC chunk.
+	limitKey string
+}
+
+// lookup never publishes a cached key for a user deleted during lock upgrade.
+func (v *V2bX) lookup(id string) (authUser, bool) {
+	v.mutex.RLock()
+	u, ok := v.usersMap[id]
+	v.mutex.RUnlock()
+	if !ok || u.limitKey != "" {
+		return u, ok
+	}
+	v.mutex.Lock()
+	defer v.mutex.Unlock()
+	u, ok = v.usersMap[id]
+	if ok && u.limitKey == "" {
+		u.limitKey = format.UserTag(v.Tag, id)
+		v.usersMap[id] = u
+	}
+	return u, ok
+}
+
 func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	if !v.has(auth) {
+	u, found := v.lookup(auth)
+	if !found {
 		return false, ""
 	}
 	// Device limit at auth time: identity is exact here (this
@@ -35,18 +60,11 @@ func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id 
 		if err != nil {
 			return false, "" // fail closed
 		}
-		if _, reject := lim.CheckLimit(format.UserTag(v.Tag, auth), extractIPFromAddr(addr), false, true); reject {
+		if _, reject := lim.CheckLimit(u.limitKey, extractIPFromAddr(addr), false, true); reject {
 			return false, ""
 		}
 	}
 	return true, auth
-}
-
-func (v *V2bX) has(uuid string) bool {
-	v.mutex.RLock()
-	defer v.mutex.RUnlock()
-	_, exists := v.usersMap[uuid]
-	return exists
 }
 
 func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
@@ -56,7 +74,7 @@ func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	}
 	n.Auth.mutex.Lock()
 	for _, user := range p.Users {
-		n.Auth.usersMap[user.Uuid] = user.Id
+		n.Auth.usersMap[user.Uuid] = authUser{uid: user.Id}
 	}
 	n.Auth.mutex.Unlock()
 	return len(p.Users), nil
@@ -128,7 +146,7 @@ func (h *Hysteria2) readTraffic(tag string, reset bool, final func(int) bool) ([
 			if !ok {
 				return true
 			}
-			uid := n.Auth.usersMap[uuid]
+			uid := n.Auth.usersMap[uuid].uid
 			if uid == 0 {
 				c.Delete(uuid)
 				return true

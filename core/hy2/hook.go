@@ -8,7 +8,7 @@ import (
 	"github.com/emperorkingdom/hello-world/common/counter"
 	"github.com/emperorkingdom/hello-world/common/format"
 	"github.com/emperorkingdom/hello-world/limiter"
-	"github.com/juju/ratelimit"
+
 	"go.uber.org/zap"
 )
 
@@ -99,8 +99,14 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	// per-stream), and must not recreate a traffic counter that
 	// GetUserTrafficSlice would later drop as uid=0. Returning
 	// false makes the hysteria server close the whole connection.
-	if h.auth != nil && !h.auth.has(id) {
-		return false
+	var user authUser
+	if h.auth != nil {
+		user, ok = h.auth.lookup(id)
+		if !ok {
+			return false
+		}
+	} else {
+		user.limitKey = format.UserTag(h.Tag, id)
 	}
 
 	limiterinfo, err := limiter.GetLimiter(h.Tag)
@@ -113,46 +119,25 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 
-	// Per-user speed limit: the hysteria server only has a
-	// server-wide BandwidthConfig and its Authenticator cannot
-	// return per-user rates, so throttle here. LogTraffic is
-	// called per chunk before the bytes are written (TCP copy
-	// loop and UDP datagram path), so waiting on the user's
-	// bucket paces the transfer the same way rate.Conn does for
-	// the sing core. The bucket is created by CheckLimit on
-	// connect/request events; both directions share it.
-	if limiterinfo.SpeedLimiter != nil {
-		taguuid := format.UserTag(h.Tag, id)
-		v, ok := limiterinfo.SpeedLimiter.Load(taguuid)
-		if !ok {
-			// Bucket missing: it is only created on connect/request
-			// events, and UpdateUser / node reload (AddLimiter)
-			// delete it. A long-lived connection would then run
-			// unlimited until the next request event. Recreate it
-			// here when a limit actually applies; CheckLimit with
-			// noSSUDP=false does not recount devices.
-			// Includes dynamic limits: a dynamic-only limit
-			// previously never recreated the bucket, so it did
-			// not apply to long-lived connections at all.
-			limited := limiterinfo.SpeedLimitApplies(taguuid)
-			if limited {
-				bucket, reject := limiterinfo.CheckLimit(taguuid, "", false, false)
-				if reject {
-					return false
-				}
-				if bucket != nil {
-					bucket.Wait(int64(tx + rx))
-				}
-				v = nil
-			}
-		}
-		if v != nil {
-			if bucket, ok := v.(*ratelimit.Bucket); ok && bucket != nil {
-				bucket.Wait(int64(tx + rx))
-			}
+	// Check the current rate even for an existing bucket: a long-lived
+	// stream may outlive its dynamic limit. Do not count a device per chunk.
+	bucket, reject := limiterinfo.CheckLimit(user.limitKey, "", false, false)
+	if reject {
+		return false
+	}
+	if bucket != nil {
+		bucket.Wait(int64(tx + rx))
+	}
+	// Never hold the user lock while waiting. Serialize the final check and
+	// counter write with deletion so a delayed chunk cannot recreate a
+	// removed counter or charge a reassigned UUID.
+	if h.auth != nil {
+		h.auth.mutex.RLock()
+		defer h.auth.mutex.RUnlock()
+		if current, exists := h.auth.usersMap[id]; !exists || current.uid != user.uid {
+			return false
 		}
 	}
-
 	tc := h.trafficCounter.Load()
 	if tc == nil {
 		c, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())

@@ -8,11 +8,9 @@ import (
 	"github.com/emperorkingdom/hello-world/conf"
 )
 
-var l *Lego
-
-func init() {
-	var err error
-	l, err = NewLego(&conf.CertConfig{
+func integrationLego(t *testing.T) *Lego {
+	t.Helper()
+	l, err := NewLego(&conf.CertConfig{
 		CertMode:   "dns",
 		Email:      "test@test.com",
 		CertDomain: "test.test.com",
@@ -24,9 +22,9 @@ func init() {
 		KeyFile:  "./cert/1.key",
 	})
 	if err != nil {
-		log.Println(err)
-		os.Exit(1)
+		t.Fatal(err)
 	}
+	return l
 }
 
 func TestLego_CreateCertByDns(t *testing.T) {
@@ -36,7 +34,7 @@ func TestLego_CreateCertByDns(t *testing.T) {
 	if os.Getenv("V2BX_LEGO_TEST") == "" {
 		t.Skip("set V2BX_LEGO_TEST=1 to run the real ACME integration test")
 	}
-	err := l.CreateCert()
+	err := integrationLego(t).CreateCert()
 	if err != nil {
 		t.Error(err)
 	}
@@ -46,5 +44,5 @@ func TestLego_RenewCert(t *testing.T) {
 	if os.Getenv("V2BX_LEGO_TEST") == "" {
 		t.Skip("set V2BX_LEGO_TEST=1 to run the real ACME integration test")
 	}
-	log.Println(l.RenewCert())
+	log.Println(integrationLego(t).RenewCert())
 }

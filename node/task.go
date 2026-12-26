@@ -151,18 +151,17 @@ func pruneAliveMap(alive map[int]int, lists ...[]panel.UserInfo) map[int]int {
 	if len(alive) <= 4*users+1024 {
 		return alive
 	}
-	known := make(map[int]struct{}, users)
+	// Deleting keys leaves the original large map's backing storage live.
+	// Walk just the known IDs and let the response map be collected.
+	kept := make(map[int]int, users)
 	for _, list := range lists {
-		for i := range list {
-			known[list[i].Id] = struct{}{}
+		for _, u := range list {
+			if count, ok := alive[u.Id]; ok {
+				kept[u.Id] = count
+			}
 		}
 	}
-	for uid := range alive {
-		if _, ok := known[uid]; !ok {
-			delete(alive, uid)
-		}
-	}
-	return alive
+	return kept
 }
 
 func (c *Controller) nodeInfoMonitor() (err error) {
@@ -198,7 +197,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	}()
 	go func() {
 		defer fetchWG.Done()
-		newA, aliveErr = c.apiClient.GetUserAlive()
+		newA, aliveErr = c.apiClient.FetchUserAlive()
 	}()
 	fetchWG.Wait()
 	if nodeErr != nil {
@@ -242,6 +241,12 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			c.logPanelFailure("apply-node", c.tag, err, "Node update failed, retrying next pull")
 			c.apiClient.ResetNodeEtag()
 			c.apiClient.ResetUserEtag()
+			// A failed config must not indefinitely postpone revocations.
+			// Only reconcile a known-good old listener. Never grant a new
+			// identity on a port that the panel meant to replace.
+			if !c.rebuildPending && newU != nil {
+				return c.applyUserDelta(retainedUsers(c.userList, newU), newA)
+			}
 			return nil
 		}
 		c.rebuildPending = false
@@ -262,6 +267,27 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		// exit
 		return nil
 	}
+	return c.applyUserDelta(newU, newA)
+}
+
+// retainedUsers keeps current identities with their latest limits. A
+// reassigned UUID or rotated credential must wait for a successful reload.
+func retainedUsers(old, next []panel.UserInfo) []panel.UserInfo {
+	current := make(map[int]string, len(old))
+	for _, u := range old {
+		current[u.Id] = u.Uuid
+	}
+	kept := make([]panel.UserInfo, 0, min(len(old), len(next)))
+	for _, u := range next {
+		if id, ok := current[u.Id]; ok && id == u.Uuid {
+			kept = append(kept, u)
+		}
+	}
+	return kept
+}
+
+// Caller holds c.mu. A nil list means 304, not a complete empty list.
+func (c *Controller) applyUserDelta(newU []panel.UserInfo, newA map[int]int) (err error) {
 	// Use the latest panel counts after applying any user replacements.
 	defer c.limiter.SetAliveList(newA)
 	// node no changed, check users. newU == nil means 304 unchanged;

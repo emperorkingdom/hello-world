@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -43,6 +44,7 @@ var (
 )
 
 type Service[U comparable] struct {
+	usersMu              sync.RWMutex
 	userKey              map[U][16]byte
 	userIdCipher         map[U]cipher.Block
 	replayFilter         replay.Filter
@@ -76,8 +78,8 @@ func NewService[U comparable](handler Handler, options ...ServiceOption) *Servic
 }
 
 func (s *Service[U]) UpdateUsers(userList []U, userIdList []string, alterIdList []int) error {
-	userKeyMap := make(map[U][16]byte)
-	userIdCipherMap := make(map[U]cipher.Block)
+	userKeyMap := make(map[U][16]byte, len(userList))
+	userIdCipherMap := make(map[U]cipher.Block, len(userList))
 	userAlterIds := make(map[U][][16]byte)
 	for i, user := range userList {
 		userId := userIdList[i]
@@ -103,6 +105,8 @@ func (s *Service[U]) UpdateUsers(userList []U, userIdList []string, alterIdList 
 			userAlterIds[user] = alterIds
 		}
 	}
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	s.userKey = userKeyMap
 	s.userIdCipher = userIdCipherMap
 	s.alterIds = userAlterIds
@@ -112,31 +116,38 @@ func (s *Service[U]) UpdateUsers(userList []U, userIdList []string, alterIdList 
 }
 
 func (s *Service[U]) Start() error {
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	const updateInterval = 10 * time.Second
-	if len(s.alterIds) > 0 {
+	if len(s.alterIds) > 0 && s.alterIdUpdateTask == nil {
 		s.alterIdUpdateTask = time.NewTicker(updateInterval)
 		s.alterIdUpdateDone = make(chan struct{})
-		go s.loopGenerateLegacyKeys()
+		go s.loopGenerateLegacyKeys(s.alterIdUpdateTask.C, s.alterIdUpdateDone)
 	}
 	return nil
 }
 
 func (s *Service[U]) Close() error {
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	if s.alterIdUpdateTask != nil {
 		s.alterIdUpdateTask.Stop()
 		close(s.alterIdUpdateDone)
+		s.alterIdUpdateTask = nil
 	}
 	return nil
 }
 
-func (s *Service[U]) loopGenerateLegacyKeys() {
+func (s *Service[U]) loopGenerateLegacyKeys(tick <-chan time.Time, done <-chan struct{}) {
 	for {
 		select {
-		case <-s.alterIdUpdateDone:
+		case <-done:
 			return
-		case <-s.alterIdUpdateTask.C:
+		case <-tick:
 		}
+		s.usersMu.Lock()
 		s.generateLegacyKeys()
+		s.usersMu.Unlock()
 	}
 }
 
@@ -171,10 +182,12 @@ func (s *Service[U]) generateLegacyKeys() {
 func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
 	const headerLenBufferLen = 2 + CipherOverhead
 	const aeadMinHeaderLen = 16 + headerLenBufferLen + 8 + CipherOverhead + 42
+	s.usersMu.RLock()
 	minHeaderLen := aeadMinHeaderLen
 	if len(s.alterIds) > 0 {
 		minHeaderLen = 16 + 38
 	}
+	s.usersMu.RUnlock()
 
 	requestBuffer := buf.New()
 	defer requestBuffer.Release()
@@ -194,11 +207,17 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		}
 	}
 
+	// All three maps are replaced, never mutated after publication.
+	// Snapshot after the blocking read and release the lock before scanning
+	// users, doing more I/O or invoking the inbound callback.
+	s.usersMu.RLock()
+	ciphers, legacy, keys := s.userIdCipher, s.alterIdMap, s.userKey
+	s.usersMu.RUnlock()
 	authId := requestBuffer.To(16)
 	var decodedId [16]byte
 	var user U
 	var found bool
-	for currUser, userIdBlock := range s.userIdCipher {
+	for currUser, userIdBlock := range ciphers {
 		userIdBlock.Decrypt(decodedId[:], authId)
 		timestamp := int64(binary.BigEndian.Uint64(decodedId[:]))
 		checksum := binary.BigEndian.Uint32(decodedId[12:])
@@ -220,7 +239,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	var legacyTimestamp uint64
 	if !found {
 		copy(decodedId[:], authId)
-		if currUser, loaded := s.alterIdMap[decodedId]; loaded {
+		if currUser, loaded := legacy[decodedId]; loaded {
 			found = true
 			legacyProtocol = true
 			user = currUser.User
@@ -232,7 +251,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	}
 
 	ctx = auth.ContextWithUser(ctx, user)
-	cmdKey := s.userKey[user]
+	cmdKey := keys[user]
 	var headerReader io.Reader
 	var headerBuffer []byte
 
@@ -247,7 +266,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
-		userKey := s.userKey[user]
+		userKey := keys[user]
 		headerReader = NewStreamReader(reader, userKey[:], timeHash.Sum(nil))
 		headerBuffer = make([]byte, 38)
 		_, err = io.ReadFull(headerReader, headerBuffer)

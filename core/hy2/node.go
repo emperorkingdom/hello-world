@@ -63,7 +63,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			return fmt.Errorf("failed to parse server config: %w", err)
 		}
 	}
-	auth := &V2bX{Tag: tag, usersMap: make(map[string]int)}
+	auth := &V2bX{Tag: tag, usersMap: make(map[string]authUser)}
 	n := &Hysteria2node{
 		Tag:    tag,
 		Logger: h.Logger,

@@ -1,10 +1,22 @@
 package node
 
 import (
+	"math"
+
 	"github.com/emperorkingdom/hello-world/api/panel"
 	vCore "github.com/emperorkingdom/hello-world/core"
 	log "github.com/sirupsen/logrus"
 )
+
+// Match the panel encoder: do not let corrupted or overflowing counters
+// erase a positive pending balance.
+func addBytes(a, b int64) int64 {
+	a, b = max(a, 0), max(b, 0)
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
 
 // mergeTraffic sums traffic entries by UID, preserving first-seen
 // order. Index-map + value slice instead of map[int]*UserTraffic:
@@ -22,9 +34,10 @@ func mergeTraffic(lists ...[]panel.UserTraffic) []panel.UserTraffic {
 	for _, list := range lists {
 		for _, t := range list {
 			if i, ok := index[t.UID]; ok {
-				out[i].Upload += t.Upload
-				out[i].Download += t.Download
+				out[i].Upload = addBytes(out[i].Upload, t.Upload)
+				out[i].Download = addBytes(out[i].Download, t.Download)
 			} else {
+				t.Upload, t.Download = max(t.Upload, 0), max(t.Download, 0)
 				index[t.UID] = len(out)
 				out = append(out, t)
 			}
@@ -175,7 +188,7 @@ func (c *Controller) accumulateDynamicTraffic(fresh []panel.UserTraffic) {
 		if t.Upload < 0 || t.Download < 0 {
 			continue
 		}
-		total := t.Upload + t.Download
+		total := addBytes(t.Upload, t.Download)
 		if total <= 0 {
 			continue
 		}
@@ -184,7 +197,7 @@ func (c *Controller) accumulateDynamicTraffic(fresh []panel.UserTraffic) {
 			// User already removed from the list; nothing to limit.
 			continue
 		}
-		c.traffic[uuid] += total
+		c.traffic[uuid] = addBytes(c.traffic[uuid], total)
 	}
 }
 
@@ -279,22 +292,21 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		onlineCount := len(*onlineDevice)
 		// Online eligibility counts this interval only. Missing rows have
 		// zero bytes, and replayed batches are not fresh usage.
-		var result []panel.OnlineUser
+		reported := 0
 		eligible := make(map[int]bool)
-		for _, traffic := range drained {
-			if traffic.Upload+traffic.Download >= minTraffic*1000 {
-				eligible[traffic.UID] = true
-			}
-		}
-		for _, online := range *onlineDevice {
-			if minTraffic == 0 || eligible[online.UID] {
-				result = append(result, online)
+		if minTraffic > 0 && onlineCount > 0 {
+			for _, traffic := range drained {
+				if addBytes(traffic.Upload, traffic.Download) >= minTraffic*1000 {
+					eligible[traffic.UID] = true
+				}
 			}
 		}
 		data := make(map[int][]string)
-		for _, onlineuser := range result {
-			// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
-			data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
+		for _, online := range *onlineDevice {
+			if minTraffic == 0 || eligible[online.UID] {
+				data[online.UID] = append(data[online.UID], online.IP)
+				reported++
+			}
 		}
 		c.mu.Lock()
 		data = mergeOnlineMaps(c.pendingOnline, data)
@@ -308,7 +320,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 				c.logPanelFailureLevel("online-report", tag, err,
 					"Report online users failed, will retry", log.InfoLevel)
 			} else {
-				log.WithField("tag", tag).Infof("Total %d online users, %d Reported", onlineCount, len(result))
+				log.WithField("tag", tag).Infof("Total %d online users, %d Reported", onlineCount, reported)
 				log.WithField("tag", tag).Debugf("Online users: %+v", data)
 			}
 		}
@@ -323,31 +335,32 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 // entries are rebuilt; comparing only uuid+SpeedLimit silently kept the
 // old device limit / uid mapping forever.
 func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {
-	type userKey struct {
-		uuid        string
-		id          int
-		speedLimit  int
-		deviceLimit int
+	// The panel usually emits stable order. Trim unchanged ends before
+	// allocating the multiset. Edited or shuffled middles still use all
+	// identity and limit fields, including multiplicity.
+	for len(old) > 0 && len(new) > 0 && old[0] == new[0] {
+		old, new = old[1:], new[1:]
 	}
-	keyOf := func(u panel.UserInfo) userKey {
-		return userKey{u.Uuid, u.Id, u.SpeedLimit, u.DeviceLimit}
+	for len(old) > 0 && len(new) > 0 && old[len(old)-1] == new[len(new)-1] {
+		old, new = old[:len(old)-1], new[:len(new)-1]
 	}
-	remaining := make(map[userKey]int, len(old))
+	if len(old) == 0 || len(new) == 0 {
+		return append(deleted, old...), append(added, new...)
+	}
+	remaining := make(map[panel.UserInfo]int, len(old))
 	for _, user := range old {
-		remaining[keyOf(user)]++
+		remaining[user]++
 	}
 	for _, user := range new {
-		key := keyOf(user)
-		if remaining[key] > 0 {
-			remaining[key]--
+		if remaining[user] > 0 {
+			remaining[user]--
 		} else {
 			added = append(added, user)
 		}
 	}
 	for _, user := range old {
-		key := keyOf(user)
-		if remaining[key] > 0 {
-			remaining[key]--
+		if remaining[user] > 0 {
+			remaining[user]--
 			deleted = append(deleted, user)
 		}
 	}

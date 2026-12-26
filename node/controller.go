@@ -77,7 +77,6 @@ type Controller struct {
 	// destructively, so without this the snapshot was lost.
 	pendingOnline             map[int][]string
 	userList                  []panel.UserInfo
-	aliveMap                  map[int]int
 	info                      *panel.NodeInfo
 	nodeInfoMonitorPeriodic   *task.Task
 	userReportPeriodic        *task.Task
@@ -122,12 +121,12 @@ func (c *Controller) Start() error {
 	// Zero users is legitimate (all expired / over traffic): start
 	// the node anyway so users who subscribe later are picked up by
 	// the monitor instead of the node staying down until restart.
-	c.aliveMap, err = c.apiClient.GetUserAlive()
+	alive, err := c.apiClient.FetchUserAlive()
 	if err != nil {
 		// Alive list only feeds device-limit accounting; starting
 		// without it beats not starting at all.
 		log.WithField("err", err).Error("get user alive list failed, starting without it")
-		c.aliveMap = nil
+		alive = nil
 		err = nil
 	}
 	if len(c.Options.Name) == 0 {
@@ -137,7 +136,7 @@ func (c *Controller) Start() error {
 	}
 
 	// add limiter
-	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
+	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, pruneAliveMap(alive, c.userList))
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
 		limiter.DeleteLimiter(c.tag)

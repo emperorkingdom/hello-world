@@ -1,6 +1,6 @@
 # V2bX
 
-> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.14-wei**（2026-12-24）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
+> 本仓库为维护更新版，基于原项目 [wyx2685/V2bX](https://github.com/wyx2685/V2bX)（保留出处），做了内核升级、依赖升级与大量 bug 修复。当前版本 **v0.2.15-wei**（2026-12-26）。逐版更新说明见 [UPDATE_NOTES.md](UPDATE_NOTES.md)。
 
 [![](https://img.shields.io/badge/TgChat-UnOfficialV2Board%E4%BA%A4%E6%B5%81%E7%BE%A4-green)](https://t.me/unofficialV2board)
 [![](https://img.shields.io/badge/TgChat-YuzukiProjects%E4%BA%A4%E6%B5%81%E7%BE%A4-blue)](https://t.me/YuzukiProjects)
@@ -10,7 +10,7 @@ A V2board node server based on multi core, modified from XrayR.
 
 **注意：本项目需要搭配[修改版 V2board](https://github.com/wyx2685/v2board)（Xboard 同类面板亦可对接）。**
 
-## 当前版本与内核（v0.2.14-wei）
+## 当前版本与内核（v0.2.15-wei）
 
 | 内核 | 版本 | 说明 |
 |---|---|---|
@@ -38,10 +38,12 @@ A V2board node server based on multi core, modified from XrayR.
 
 | NodeType | 可用内核 | 默认内核 |
 |---|---|---|
-| vmess | sing / xray | **sing**（新版 xray 拒绝 VMess `security=auto`，sing 正常；xray 为回退） |
+| vmess | sing / xray | **sing** |
 | vless / trojan / shadowsocks | xray / sing | xray |
 | hysteria2 | hysteria2 专用核 / sing | hysteria2 专用核 |
 | hysteria（Hysteria1）/ tuic / anytls | sing | sing |
+
+**VMess + TLS 兼容性**　部分 sing-box 客户端在 TLS 下会将 `auto` 选成 `zero`，Xray 会拒绝此模式。若使用 Xray，可在受影响的客户端将 VMess 出站的 `security` 显式设为 `aes-128-gcm`，同时保持 TLS 和证书校验开启。详见 [更新说明](UPDATE_NOTES.md)。
 
 ## 功能介绍
 
@@ -68,7 +70,7 @@ wget -N https://raw.githubusercontent.com/emperorkingdom/hello-world/master/inst
 
 脚本打开 **0–17 管理菜单**：0 修改配置；1 安装、2 更新、3 卸载；4 启动、5 停止、6 重启、7 状态、8 日志；9/10 开机自启开关；11 一键 BBR；12 查看版本；13 生成 X25519 密钥；14 升级维护脚本；15 生成配置文件；16 放行所有端口；17 退出。
 
-二进制从 GitHub Release `v0.2.14-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
+二进制从 GitHub Release `v0.2.15-wei` 下载（`V2bX-wei-linux-amd64.tar.gz`，仅 amd64）。安装后二进制在 `/usr/local/V2bX/V2bX`，配置在 `/etc/V2bX/config.json`，systemd 服务名 `V2bX`；菜单脚本同时装到 `/usr/local/bin/v2bx`，之后输 `v2bx` 即可打开菜单。
 
 **从旧版升级**　先用菜单第 14 项升级脚本，退出并重新运行 `v2bx`，再选第 2 项。新版脚本会校验压缩包同名的 `.sha256` 文件，备份原程序和脚本，并在重启失败时尝试回滚。实际配置 `/etc/V2bX/config.json` 保持不变。
 
